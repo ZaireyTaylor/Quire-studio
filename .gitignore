@@ -1,0 +1,31 @@
+# Python / virtual environment
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# Build artifacts & release archives
+build/
+dist/
+dist_universal/
+*.tar.gz
+*.AppImage
+*.spec
+*.plasmoid
+build_info.json
+edition_config.json
+
+# Local agent / workspace-only docs & plugin
+.agents/
+QUIRE_AGENT_SPEC.md
+SCRIPTORIUM_AGENT_SPEC.md
+
+# Project runtime / scratch files
+.notes/
+.snapshots/
+.trash/
+*.log
+
+# Private personal novel overlay (never commit to GitHub)
+personal_overlay.json
+sardinia_map.py

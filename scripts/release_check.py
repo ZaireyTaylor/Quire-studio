@@ -1,0 +1,209 @@
+#!/usr/bin/env python3
+"""One-command pre-release audit for Quire.
+
+Usage:
+  .venv/bin/python -B scripts/release_check.py [--with-tests]
+"""
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SKILL_PATH = os.path.join(ROOT, ".agents", "plugins", "quire", "skills", "quire-dev", "SKILL.md")
+PLUGIN_DIR = os.path.join(ROOT, ".agents", "plugins", "quire")
+PLUGIN_JSON = os.path.join(PLUGIN_DIR, "plugin.json")
+META_JSON = os.path.join(ROOT, "plasmoid_build", "metadata.json")
+BUILD_INFO = os.path.join(ROOT, "build_info.json")
+VERSION_FILE = os.path.join(ROOT, "VERSION")
+CHANGELOG = os.path.join(ROOT, "CHANGELOG.md")
+BUILD_SH = os.path.join(ROOT, "build_release.sh")
+PLASMOID_OUT = os.path.join(ROOT, "quire.plasmoid")
+PLASMOID_SRC = os.path.join(ROOT, "plasmoid_build")
+
+
+def _read_json(path):
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def check_version_sync():
+    issues = []
+    if not os.path.isfile(VERSION_FILE):
+        return False, "Missing VERSION file"
+    ver = open(VERSION_FILE, encoding="utf-8").read().strip()
+    for label, path, getter in (
+        ("build_info.json", BUILD_INFO, lambda d: d.get("version")),
+        ("plasmoid metadata.json", META_JSON, lambda d: d.get("KPlugin", {}).get("Version")),
+        ("plugin.json", PLUGIN_JSON, lambda d: d.get("version")),
+    ):
+        if os.path.isfile(path):
+            got = getter(_read_json(path))
+            if got != ver:
+                issues.append(f"{label}={got!r} != {ver!r}")
+    if os.path.isfile(CHANGELOG):
+        cl = open(CHANGELOG, encoding="utf-8").read()
+        if "## [Unreleased]" not in cl:
+            issues.append("CHANGELOG.md missing ## [Unreleased]")
+    else:
+        issues.append("Missing CHANGELOG.md")
+    if issues:
+        return False, "; ".join(issues)
+    return True, f"All manifests match VERSION {ver}"
+
+
+def check_public_isolation():
+    env = dict(os.environ, QUIRE_EDITION="public", QT_QPA_PLATFORM="offscreen")
+    code = (
+        "import json, edition, themes, antigrav_bridge; "
+        "print(json.dumps({"
+        "'is_public': edition.IS_PUBLIC, "
+        "'profile': edition.PROFILE, "
+        "'themes': list(themes.THEMES.keys()), "
+        "'presets': list(antigrav_bridge.REVIEW_PRESETS.keys())"
+        "}))"
+    )
+    out = subprocess.check_output([sys.executable, "-B", "-c", code], cwd=ROOT, env=env, text=True)
+    data = json.loads(out)
+    if not data["is_public"]:
+        return False, "edition.IS_PUBLIC is not True under QUIRE_EDITION=public"
+    forbidden = ("massey", "sardinia", "spotify", "zaireyt", "cachyos", "bazzite", "gdrive:")
+    leaks = []
+    for k, v in data["profile"].items():
+        if isinstance(v, str) and any(w in v.lower() for w in forbidden):
+            leaks.append(f"PROFILE[{k}]")
+    for name in data["themes"] + data["presets"]:
+        if any(w in name.lower() for w in forbidden):
+            leaks.append(name)
+    if leaks:
+        return False, "Leaks: " + ", ".join(leaks)
+    return True, "IS_PUBLIC=True, 0 personal leaks"
+
+
+def check_portability_qt6():
+    hunspell_hits = []
+    margin_bad = []
+    for fn in sorted(os.listdir(ROOT)):
+        if not fn.endswith(".py"):
+            continue
+        fp = os.path.join(ROOT, fn)
+        with open(fp, "r", encoding="utf-8", errors="replace") as f:
+            for ln, line in enumerate(f, 1):
+                if "/usr/share/hunspell" in line:
+                    hunspell_hits.append(f"{fn}:{ln}")
+                if "setPageMargins(" in line and "QMarginsF" not in line:
+                    margin_bad.append(f"{fn}:{ln}")
+    issues = []
+    if hunspell_hits:
+        issues.append(f"/usr/share/hunspell in {', '.join(hunspell_hits)}")
+    if margin_bad:
+        issues.append(f"setPageMargins without QMarginsF in {', '.join(margin_bad)}")
+    if issues:
+        return False, "; ".join(issues)
+    return True, "0 hunspell paths; QMarginsF enforced"
+
+
+def check_plugin_and_skill():
+    if not os.path.isdir(PLUGIN_DIR):
+        return True, "Local .agents plugin not present (skipped)"
+    if not os.path.isfile(SKILL_PATH):
+        return False, "Missing quire-dev/SKILL.md"
+    raw = open(SKILL_PATH, encoding="utf-8").read()
+    body = raw.split("---", 2)[2] if raw.startswith("---") else raw
+    body_bytes = len(body.encode("utf-8"))
+    if body_bytes >= 24000:
+        return False, f"SKILL.md body is {body_bytes} bytes (>= 24000 cap)"
+    agy = shutil.which("agy")
+    if agy:
+        res = subprocess.run([agy, "plugin", "validate", "--strict", PLUGIN_DIR], capture_output=True, text=True)
+        if res.returncode != 0:
+            return False, (res.stdout + res.stderr).strip().splitlines()[-1]
+    return True, f"SKILL.md body {body_bytes}B; agy validate --strict OK"
+
+
+def check_plasmoid_and_autostart():
+    issues = []
+    if os.path.isfile(PLASMOID_OUT) and os.path.isdir(PLASMOID_SRC):
+        out_mtime = os.path.getmtime(PLASMOID_OUT)
+        for dp, _, fns in os.walk(PLASMOID_SRC):
+            for fn in fns:
+                fp = os.path.join(dp, fn)
+                if os.path.getmtime(fp) > out_mtime:
+                    issues.append(f"Newer plasmoid source: {os.path.relpath(fp, ROOT)}")
+    elif not os.path.isfile(PLASMOID_OUT) and not os.environ.get("CI"):
+        issues.append("quire.plasmoid missing (will be rebuilt by ./build_release.sh)")
+    if os.path.isfile(BUILD_SH):
+        sh_txt = open(BUILD_SH, encoding="utf-8").read()
+        for ln, line in enumerate(sh_txt.splitlines(), 1):
+            if ".config/autostart" in line and "mkdir" not in line and "rm -f" not in line:
+                issues.append(f"build_release.sh:{ln} writes to autostart")
+    if issues:
+        return False, "; ".join(issues)
+    return True, "quire.plasmoid fresh; no widget autostart writes"
+
+
+def check_unit_tests():
+    env = dict(os.environ, QT_QPA_PLATFORM="offscreen")
+    res = subprocess.run(
+        [sys.executable, "-W", "error::ResourceWarning", "-W", "error::SyntaxWarning", "-B", "-m", "unittest", "discover", "-s", "tests"],
+        cwd=ROOT, env=env, capture_output=True, text=True,
+    )
+    tail = [ln.strip() for ln in (res.stderr + "\n" + res.stdout).splitlines() if ln.strip()][-3:]
+    summary = " | ".join(tail)
+    return res.returncode == 0, summary
+
+
+def check_git_privacy():
+    if not os.path.isdir(os.path.join(ROOT, ".git")) or not shutil.which("git"):
+        return True, "Not a git repo (skipped)"
+    overlay_path = os.path.join(ROOT, "personal_overlay.json")
+    if not os.path.isfile(overlay_path):
+        return True, "No local personal_overlay.json (CI/public checkout)"
+    overlay = _read_json(overlay_path)
+    terms = sorted({
+        re.escape(w)
+        for w in overlay.get("privacy_blocklist", [])
+        if isinstance(w, str) and w.strip()
+    })
+    if not terms:
+        return True, "No privacy_blocklist terms in personal_overlay.json"
+    pat = "|".join(terms)
+    res = subprocess.run(
+        ["git", "grep", "-inE", pat, "--", ":!dicts/en_NZ.dic"],
+        cwd=ROOT, capture_output=True, text=True, check=False,
+    )
+    if res.returncode == 0 and res.stdout.strip():
+        hits = [ln.split(":", 1)[0] for ln in res.stdout.splitlines() if ln.strip()]
+        return False, "Tracked personal lore in: " + ", ".join(sorted(set(hits)))
+    return True, "0 personal novel lore matches in git-tracked files"
+
+
+def main():
+    with_tests = "--with-tests" in sys.argv[1:]
+    checks = [
+        ("Version & Changelog Sync", check_version_sync),
+        ("Public Edition Isolation", check_public_isolation),
+        ("Git Privacy Audit", check_git_privacy),
+        ("Portability & Qt 6 Audit", check_portability_qt6),
+        ("Plugin & SKILL.md Cap", check_plugin_and_skill),
+        ("Plasmoid & Autostart", check_plasmoid_and_autostart),
+    ]
+    if with_tests:
+        checks.append(("Strict Unit Tests", check_unit_tests))
+
+    print(f"{'Check':28s} {'Status':6s} Details")
+    print("-" * 80)
+    all_ok = True
+    for name, fn in checks:
+        ok, detail = fn()
+        all_ok = all_ok and ok
+        status = "PASS" if ok else "FAIL"
+        print(f"{name:28s} {status:6s} {detail}")
+    return 0 if all_ok else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

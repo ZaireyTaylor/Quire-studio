@@ -1,0 +1,672 @@
+import io
+import json
+import os
+import re
+import subprocess
+import shutil
+import tempfile
+import zipfile
+from PySide6.QtCore import QMarginsF, QSizeF, Qt
+from PySide6.QtGui import (
+    QColor, QFont, QPageLayout, QPageSize, QTextBlockFormat, QTextCharFormat, QTextCursor, QTextDocument,
+    QTextDocumentFragment, QTextFormat
+)
+from PySide6.QtPrintSupport import QPrintDialog, QPrintPreviewDialog, QPrinter
+from edition import PROFILE, atomic_write_text
+from formatting import DEFAULT_TEXT_STYLES, parse_block, strip_gm_blocks, strip_inline_markers
+from tracker import count_words
+
+DEFAULT_EXPORT_PRESETS = {
+    PROFILE["academic_preset_pdf"]: {
+        "scope": "chapter", "fmt": ".pdf", "page_size": "A4 (Standard)",
+        "academic": True, "headings": True, "breaks": True,
+    },
+    PROFILE["academic_preset_docx"]: {
+        "scope": "chapter", "fmt": ".docx", "page_size": "A4 (Standard)",
+        "academic": True, "headings": True, "breaks": True,
+    },
+    "Beta Reader PDF (A5)": {
+        "scope": "book", "fmt": ".pdf", "page_size": "A5 (Paperback)",
+        "academic": False, "headings": True, "breaks": True,
+    },
+    "Novel Manuscript (EPUB)": {
+        "scope": "book", "fmt": ".epub", "page_size": "A5 (Paperback)",
+        "academic": False, "headings": True, "breaks": True,
+    },
+    "Novel Manuscript (DOCX)": {
+        "scope": "book", "fmt": ".docx", "page_size": "A5 (Paperback)",
+        "academic": False, "headings": True, "breaks": True,
+    },
+    "Combined Markdown (.md)": {
+        "scope": "book", "fmt": ".md", "page_size": "A5 (Paperback)",
+        "academic": False, "headings": True, "breaks": False,
+    },
+}
+
+def _pandoc_bin():
+    try:
+        import pypandoc
+        return pypandoc.get_pandoc_path()
+    except Exception:
+        return shutil.which("pandoc") or "pandoc"
+
+PB = chr(92) + "pagebreak"
+
+PAGE_SIZES = {
+    "A5 (Paperback)": QPageSize(QPageSize.A5),
+    "A4 (Standard)": QPageSize(QPageSize.A4),
+    "US Trade (6x9 in)": QPageSize(QSizeF(152.4, 228.6), QPageSize.Millimeter),
+}
+
+def _build_academic_reference(pandoc_bin, ext, out_path):
+    """Create a minimal double-spaced 12pt en-NZ reference doc from Pandoc's built-in template."""
+    tmpl_name = "reference.docx" if ext == ".docx" else "reference.odt"
+    res = subprocess.run([pandoc_bin, "--print-default-data-file", tmpl_name], capture_output=True)
+    if res.returncode != 0 or not res.stdout:
+        return False
+    with zipfile.ZipFile(io.BytesIO(res.stdout), "r") as zin, zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as zout:
+        for item in zin.infolist():
+            data = zin.read(item.filename)
+            if ext == ".docx" and item.filename == "word/styles.xml":
+                xml = data.decode("utf-8")
+                xml = xml.replace('<w:spacing w:after="200" />', '<w:spacing w:after="200" w:line="480" w:lineRule="auto" />')
+                xml = xml.replace('w:val="en-US"', 'w:val="en-NZ"')
+                data = xml.encode("utf-8")
+            elif ext == ".odt" and item.filename == "styles.xml":
+                xml = data.decode("utf-8")
+                xml = xml.replace('style:contextual-spacing="false" />', 'style:contextual-spacing="false" fo:line-height="200%" />')
+                data = xml.encode("utf-8")
+            zout.writestr(item, data)
+    return True
+
+_QT_ALIGNS = {
+    "left": Qt.AlignLeft,
+    "center": Qt.AlignHCenter,
+    "right": Qt.AlignRight,
+    "justify": Qt.AlignJustify,
+}
+
+def _configure_printer(printer, page_size_name="A5 (Paperback)", academic_style=False):
+    ps = PAGE_SIZES.get(page_size_name, QPageSize(QPageSize.A5))
+    printer.setPageSize(ps)
+    m = 25.4 if academic_style else 18.0
+    v_margin = 25.4 if academic_style else 20.0
+    printer.setPageMargins(QMarginsF(m, v_margin, m, v_margin), QPageLayout.Millimeter)
+
+def _build_print_document(md_text, academic_style=False, text_styles=None, book_paragraph_style="gap"):
+    styles = text_styles or DEFAULT_TEXT_STYLES
+    doc = QTextDocument()
+    if academic_style:
+        base_font = QFont("Liberation Serif", 12)
+        base_font.setStyleHint(QFont.Serif)
+    else:
+        b = styles.get("body", DEFAULT_TEXT_STYLES["body"])
+        base_font = QFont(b["family"], int(b["size"]))
+    doc.setDefaultFont(base_font)
+
+    style_fonts = {}
+    for key in ("title", "subtitle", "body"):
+        if academic_style:
+            f = QFont("Liberation Serif", 12 if key == "body" else (14 if key == "title" else 13))
+            f.setStyleHint(QFont.Serif)
+            f.setBold(key == "title")
+            f.setItalic(key == "subtitle")
+        else:
+            sc = styles.get(key, DEFAULT_TEXT_STYLES[key])
+            f = QFont(sc["family"], int(sc["size"]))
+            f.setBold(bool(sc.get("bold", False)))
+            f.setItalic(bool(sc.get("italic", False)))
+        style_fonts[key] = f
+
+    sections = [s.strip() for s in md_text.split(PB)]
+    sections = [s for s in sections if s] or [""]
+    cursor = QTextCursor(doc)
+    first_block = True
+
+    lh_type = QTextBlockFormat.LineHeightTypes.ProportionalHeight.value
+    scene_breaks = {"***", "---", "* * *", "— — —", "###"}
+    for idx, section_md in enumerate(sections):
+        lines = section_md.splitlines() or [""]
+        prev_was_break = True
+        for l_idx, raw_line in enumerate(lines):
+            style, align, inner, pre_len, suf_len = parse_block(raw_line)
+            has_align_tag = bool(pre_len and suf_len)
+            is_scene = (not academic_style) and (raw_line.strip() in scene_breaks)
+            bf = QTextBlockFormat()
+            bf.setAlignment(Qt.AlignHCenter if is_scene else _QT_ALIGNS.get(align, Qt.AlignLeft))
+            if academic_style:
+                bf.setLineHeight(200.0, lh_type)
+            else:
+                bf.setLineHeight(135.0, lh_type)
+                if style == "title":
+                    bf.setTopMargin(14.0)
+                    bf.setBottomMargin(10.0)
+                    prev_was_break = True
+                elif style == "subtitle":
+                    bf.setTopMargin(10.0)
+                    bf.setBottomMargin(6.0)
+                    prev_was_break = True
+                elif is_scene:
+                    bf.setTopMargin(10.0)
+                    bf.setBottomMargin(10.0)
+                    prev_was_break = True
+                elif not raw_line.strip():
+                    bf.setTopMargin(6.0)
+                    bf.setBottomMargin(6.0)
+                    prev_was_break = True
+                elif book_paragraph_style == "indent":
+                    bf.setTopMargin(0.0)
+                    bf.setBottomMargin(2.0)
+                    s_in = inner.lstrip()
+                    special = (
+                        align in ("center", "right")
+                        or s_in.startswith(("> ", "- ", "* "))
+                        or (len(s_in) > 2 and s_in[0].isdigit() and s_in[1] in (".", ")"))
+                    )
+                    bf.setTextIndent(0.0 if (prev_was_break or special) else 20.0)
+                    prev_was_break = False
+                else:
+                    bf.setTopMargin(0.0)
+                    bf.setBottomMargin(10.0)
+                    bf.setTextIndent(0.0)
+                    prev_was_break = False
+            if idx > 0 and l_idx == 0:
+                bf.setPageBreakPolicy(QTextFormat.PageBreak_AlwaysBefore)
+
+            if first_block:
+                cursor.setBlockFormat(bf)
+                first_block = False
+            else:
+                cursor.insertBlock(bf)
+
+            if has_align_tag or style in ("title", "subtitle"):
+                cf = QTextCharFormat()
+                cf.setFont(style_fonts[style])
+                cursor.setCharFormat(cf)
+                cursor.insertText(inner)
+            elif raw_line.lstrip().startswith("> "):
+                bf.setLeftMargin(22.0)
+                bf.setRightMargin(14.0)
+                bf.setTopMargin(6.0)
+                bf.setBottomMargin(6.0)
+                bf.setBackground(QColor(246, 241, 227))
+                cursor.setBlockFormat(bf)
+                cf = QTextCharFormat()
+                ra_f = QFont(base_font)
+                ra_f.setItalic(True)
+                cf.setFont(ra_f)
+                cursor.setCharFormat(cf)
+                cursor.insertText(raw_line.lstrip()[2:].strip())
+            else:
+                line_doc = QTextDocument()
+                line_doc.setDefaultFont(base_font)
+                line_doc.setMarkdown(raw_line)
+                cursor.insertFragment(QTextDocumentFragment(line_doc))
+
+    return doc
+
+def _render_pdf(md_text, output_path, page_size_name="A5 (Paperback)", academic_style=False, text_styles=None, book_paragraph_style="gap"):
+    printer = QPrinter(QPrinter.HighResolution)
+    printer.setOutputFormat(QPrinter.PdfFormat)
+    printer.setOutputFileName(output_path)
+    _configure_printer(printer, page_size_name, academic_style)
+    doc = _build_print_document(md_text, academic_style, text_styles=text_styles, book_paragraph_style=book_paragraph_style)
+    doc.print_(printer)
+
+def preview_print(parent, md_text, page_size_name="A4 (Standard)", academic_style=False, text_styles=None, book_paragraph_style="gap"):
+    printer = QPrinter(QPrinter.HighResolution)
+    _configure_printer(printer, page_size_name, academic_style)
+    doc = _build_print_document(md_text, academic_style, text_styles=text_styles, book_paragraph_style=book_paragraph_style)
+    dlg = QPrintPreviewDialog(printer, parent)
+    dlg.setWindowTitle("Print Preview")
+    dlg.resize(900, 700)
+    dlg.paintRequested.connect(lambda p: doc.print_(p))
+    dlg.exec()
+
+def print_document(parent, md_text, page_size_name="A4 (Standard)", academic_style=False, text_styles=None, book_paragraph_style="gap"):
+    printer = QPrinter(QPrinter.HighResolution)
+    _configure_printer(printer, page_size_name, academic_style)
+    dlg = QPrintDialog(printer, parent)
+    dlg.setWindowTitle("Print Document")
+    if dlg.exec() == QPrintDialog.Accepted:
+        doc = _build_print_document(md_text, academic_style, text_styles=text_styles, book_paragraph_style=book_paragraph_style)
+        doc.print_(printer)
+        return True
+    return False
+
+def export_markdown_to_doc(
+    md_text, output_path, page_size_name="A5 (Paperback)", academic_style=False,
+    text_styles=None, book_paragraph_style="gap", epub_cover_path=None, reference_doc_path=None,
+):
+    low = output_path.lower()
+    if low.endswith(".pdf"):
+        _render_pdf(md_text, output_path, page_size_name, academic_style, text_styles=text_styles, book_paragraph_style=book_paragraph_style)
+        return
+    clean_md = md_text.replace(PB, "---")
+    if low.endswith(".md"):
+        with open(output_path, "w", encoding="utf-8") as f:
+            f.write(clean_md)
+        return
+    with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False, encoding="utf-8") as tmp:
+        tmp.write(clean_md)
+        tmp_path = tmp.name
+    ref_path = None
+    try:
+        pandoc_bin = _pandoc_bin()
+        cmd = [pandoc_bin, tmp_path, "-o", output_path]
+        if low.endswith(".docx") or low.endswith(".odt"):
+            if reference_doc_path and os.path.isfile(reference_doc_path):
+                cmd.extend(["--reference-doc", reference_doc_path])
+            elif academic_style:
+                ext = ".docx" if low.endswith(".docx") else ".odt"
+                with tempfile.NamedTemporaryFile(suffix=ext, delete=False) as rtmp:
+                    ref_path = rtmp.name
+                if _build_academic_reference(pandoc_bin, ext, ref_path):
+                    cmd.extend(["--reference-doc", ref_path])
+        elif low.endswith(".epub"):
+            title = os.path.splitext(os.path.basename(output_path))[0]
+            cmd.extend(["--metadata", f"title={title}"])
+            if epub_cover_path and os.path.isfile(epub_cover_path):
+                cmd.extend(["--epub-cover-image", epub_cover_path])
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            raise RuntimeError(res.stderr or "Pandoc export failed")
+    finally:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        if ref_path and os.path.exists(ref_path):
+            os.remove(ref_path)
+
+def _get_ignored(root_folder):
+    log_p = os.path.join(root_folder, ".project_wordlog.json")
+    if os.path.exists(log_p):
+        try:
+            with open(log_p, "r", encoding="utf-8", errors="replace") as f:
+                data = json.load(f)
+            return set(data.get("ignored_files", [])) | set(data.get("lecture_notes", []))
+        except Exception:
+            pass
+    return set()
+
+def _sort_by_project_order(root_folder, file_paths):
+    log_p = os.path.join(root_folder, ".project_wordlog.json")
+    order_map = {}
+    if os.path.exists(log_p):
+        try:
+            with open(log_p, "r", encoding="utf-8", errors="replace") as f:
+                order = json.load(f).get("chapter_order", [])
+            order_map = {p: idx for idx, p in enumerate(order)}
+        except Exception:
+            pass
+    return sorted(file_paths, key=lambda fp: (order_map.get(os.path.relpath(fp, root_folder), 999999), fp))
+
+def _build_massey_cover(title, word_cnt, massey_meta, nl):
+    m = massey_meta
+    inst = (m.get("institution") if "institution" in m else PROFILE["default_institution"]).strip()
+    cover_lines = [f"# {inst.upper()}", ""] if inst else []
+    if m.get("paper"):
+        cover_lines.append(f"**Paper:** {m['paper']}  ")
+    cover_lines.append(f"**Assignment:** {title}  ")
+    if m.get("name"):
+        cover_lines.append(f"**Student Name:** {m['name']}  ")
+    if m.get("student_id"):
+        cover_lines.append(f"**Student ID:** {m['student_id']}  ")
+    if m.get("lecturer"):
+        cover_lines.append(f"**Lecturer / Tutor:** {m['lecturer']}  ")
+    cover_lines.append(f"**Assessable Word Count:** {word_cnt:,} words (excluding cover page & references)  ")
+    return nl.join(cover_lines)
+
+def _collect_md_sections(root_folder, base_dir, ignored, include_headings, academic_style, nl, strip_gm=False):
+    sections = []
+    total_words = 0
+    for dirpath, dirnames, filenames in os.walk(base_dir):
+        dirnames[:] = sorted([d for d in dirnames if not d.startswith(".")])
+        rel_dir = os.path.relpath(dirpath, root_folder)
+        dir_files = _sort_by_project_order(
+            root_folder,
+            [os.path.join(dirpath, fn) for fn in filenames if os.path.isfile(os.path.join(dirpath, fn))],
+        )
+        dir_heading_added = False
+        for full_p in dir_files:
+            fn = os.path.basename(full_p)
+            if not (fn.lower().endswith(".md") and not fn.startswith(".") and fn != "worldbuilding_notes.md"):
+                continue
+            rel_p = os.path.relpath(full_p, root_folder)
+            if rel_p in ignored:
+                continue
+            if "lecture notes" in [p.lower() for p in rel_p.replace("\\", "/").split("/")[:-1]]:
+                continue
+            title = os.path.splitext(fn)[0]
+            with open(full_p, "r", encoding="utf-8", errors="replace") as f:
+                raw_body = f.read()
+            if raw_body.lstrip().startswith("QUIRE-ENC-V1:"):
+                continue
+            if strip_gm:
+                raw_body = strip_gm_blocks(raw_body)
+            body = strip_inline_markers(raw_body).strip()
+            total_words += count_words(body, exclude_references=academic_style, exclude_cover=academic_style)
+            chunk = []
+            if include_headings and not dir_heading_added and rel_dir != "." and not rel_dir.startswith("."):
+                chunk.append(f"# {rel_dir}" + nl + nl)
+                dir_heading_added = True
+            if include_headings:
+                chunk.append((f"# {title}" if academic_style else f"## {title}") + nl + nl)
+            chunk.append(body)
+            sections.append("".join(chunk))
+    return sections, total_words
+
+def compile_export_markdown(root_folder, scope="book", arc_name="", chapter_rel="", page_breaks=True, include_headings=True, academic_style=False, references_text="", massey_meta=None, strip_gm=False):
+    nl = chr(10)
+    ignored = _get_ignored(root_folder)
+    sep = (nl + nl + PB + nl + nl) if page_breaks else (nl + nl + "---" + nl + nl)
+    sections = []
+    total_words = 0
+
+    if scope == "chapter" and chapter_rel:
+        full_p = os.path.join(root_folder, chapter_rel)
+        title = os.path.splitext(os.path.basename(chapter_rel))[0]
+        with open(full_p, "r", encoding="utf-8", errors="replace") as f:
+            raw_body = f.read()
+        if raw_body.lstrip().startswith("QUIRE-ENC-V1:"):
+            raise ValueError("This file is encrypted. Unlock it before exporting.")
+        if strip_gm:
+            raw_body = strip_gm_blocks(raw_body)
+        body = strip_inline_markers(raw_body).strip()
+        total_words = count_words(body, exclude_references=academic_style, exclude_cover=academic_style)
+        heading = ((f"# {title}" if academic_style else f"## {title}") + nl + nl) if include_headings else ""
+        sections.append(heading + body)
+        cover_title = title
+    elif scope == "arc" and arc_name:
+        arc_dir = os.path.join(root_folder, arc_name)
+        sections, total_words = _collect_md_sections(root_folder, arc_dir, ignored, include_headings, academic_style, nl, strip_gm=strip_gm)
+        cover_title = arc_name
+    else:
+        sections, total_words = _collect_md_sections(root_folder, root_folder, ignored, include_headings, academic_style, nl, strip_gm=strip_gm)
+        cover_title = os.path.basename(os.path.abspath(root_folder))
+        if include_headings and sections and not academic_style:
+            sections[0] = f"# {cover_title}" + nl + nl + sections[0]
+
+    body_md = sep.join(sections)
+    parts = []
+    if academic_style and massey_meta:
+        parts.append(_build_massey_cover(cover_title, total_words, massey_meta, nl))
+        parts.append(nl + nl + PB + nl + nl)
+    parts.append(body_md)
+    if academic_style and references_text.strip():
+        parts.append(nl + nl + PB + nl + nl + "## References" + nl + nl + references_text.strip())
+    return "".join(parts)
+
+def export_custom(
+    root_folder, output_path, scope="book", arc_name="", chapter_rel="",
+    page_size_name="A5 (Paperback)", page_breaks=True, include_headings=True,
+    academic_style=False, references_text="", massey_meta=None, text_styles=None,
+    book_paragraph_style="gap", strip_gm=False, epub_cover_path=None, reference_doc_path=None,
+):
+    md_text = compile_export_markdown(
+        root_folder, scope=scope, arc_name=arc_name, chapter_rel=chapter_rel,
+        page_breaks=page_breaks, include_headings=include_headings,
+        academic_style=academic_style, references_text=references_text, massey_meta=massey_meta, strip_gm=strip_gm,
+    )
+    export_markdown_to_doc(
+        md_text, output_path, page_size_name, academic_style,
+        text_styles=text_styles, book_paragraph_style=book_paragraph_style,
+        epub_cover_path=epub_cover_path, reference_doc_path=reference_doc_path,
+    )
+
+IMPORTABLE_EXTS = {
+    ".docx": "docx",
+    ".odt": "odt",
+    ".rtf": "rtf",
+    ".html": "html",
+    ".htm": "html",
+    ".epub": "epub",
+    ".txt": "txt",
+    ".org": "org",
+    ".rst": "rst",
+    ".tex": "latex",
+    ".adoc": "asciidoc",
+}
+_MEDIA_CAPABLE_EXTS = {".docx", ".odt", ".epub", ".rtf", ".html", ".htm"}
+_PANDOC_MD_TARGET = (
+    "markdown-simple_tables-multiline_tables-grid_tables"
+    "+pipe_tables+strikeout+footnotes+fenced_code_blocks"
+)
+
+
+def _rewrite_extracted_media_links(md_path, media_dir):
+    if not media_dir or not os.path.isfile(md_path):
+        return
+    try:
+        with open(md_path, "r", encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    except OSError:
+        return
+    media_abs = os.path.abspath(media_dir).rstrip(os.sep)
+    md_dir = os.path.dirname(os.path.abspath(md_path))
+    if media_abs not in text:
+        return
+
+    def _rel(m):
+        raw = m.group(1)
+        rel = os.path.relpath(raw, md_dir).replace("\\", "/")
+        return f"({rel})"
+
+    pat = re.compile(r"\((" + re.escape(media_abs) + r"[^)\n]*)\)")
+    updated = pat.sub(_rel, text)
+    if updated != text:
+        atomic_write_text(md_path, updated)
+
+
+def import_document_to_md(src_path, dest_dir=None, media_dir=None, overwrite=False):
+    """Convert a supported document (.docx, .odt, .rtf, .html, .epub, .txt, .org, .rst, .tex, .adoc) to Markdown."""
+    if not src_path or not os.path.isfile(src_path):
+        return None
+    stem, ext = os.path.splitext(os.path.basename(src_path))
+    ext_low = ext.lower()
+    fmt = IMPORTABLE_EXTS.get(ext_low)
+    if not fmt:
+        return None
+
+    if dest_dir is None:
+        md_path = os.path.splitext(src_path)[0] + ".md"
+        if os.path.exists(md_path) and not overwrite:
+            return None
+    else:
+        os.makedirs(dest_dir, exist_ok=True)
+        md_path = os.path.join(dest_dir, f"{stem}.md")
+        if os.path.exists(md_path) and not overwrite:
+            n = 2
+            while os.path.exists(os.path.join(dest_dir, f"{stem}_{n}.md")):
+                n += 1
+            md_path = os.path.join(dest_dir, f"{stem}_{n}.md")
+
+    if fmt == "txt":
+        try:
+            with open(src_path, "r", encoding="utf-8", errors="replace") as f:
+                txt = f.read().replace("\r\n", "\n").replace("\r", "\n")
+            atomic_write_text(md_path, txt)
+            return md_path
+        except OSError:
+            return None
+
+    cmd = [
+        _pandoc_bin(), src_path,
+        "-f", fmt,
+        "-t", _PANDOC_MD_TARGET,
+        "--wrap=none",
+        "-o", md_path,
+    ]
+    use_media = bool(media_dir and ext_low in _MEDIA_CAPABLE_EXTS)
+    if use_media:
+        cmd.append(f"--extract-media={media_dir}")
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode == 0 and os.path.isfile(md_path):
+        if use_media:
+            _rewrite_extracted_media_links(md_path, media_dir)
+        return md_path
+    return None
+
+
+def scan_and_import_folder(root_folder):
+    """Scan root_folder recursively and convert importable documents to sibling .md files."""
+    imported, skipped, failed = [], 0, []
+    if not root_folder or not os.path.isdir(root_folder):
+        return (imported, skipped, failed)
+    media_dir = os.path.join(root_folder, "images")
+    for dp, dns, fns in os.walk(root_folder):
+        dns[:] = sorted([d for d in dns if not d.startswith(".")])
+        for fn in sorted(fns):
+            if fn.startswith("."):
+                continue
+            ext = os.path.splitext(fn)[1].lower()
+            if ext not in IMPORTABLE_EXTS:
+                continue
+            src = os.path.join(dp, fn)
+            sib_md = os.path.splitext(src)[0] + ".md"
+            if os.path.exists(sib_md):
+                skipped += 1
+                continue
+            out = import_document_to_md(src, media_dir=media_dir)
+            if out:
+                imported.append(out)
+            else:
+                failed.append(src)
+    return (imported, skipped, failed)
+
+
+def import_odt_to_md(odt_path):
+    return import_document_to_md(odt_path)
+
+
+def extract_pdf_text_to_md(pdf_path, dest_dir=None, overwrite=False):
+    """Extract plain text from a PDF using pypdf (if installed) or pdftotext."""
+    if not pdf_path or not os.path.isfile(pdf_path):
+        return None
+    stem, ext = os.path.splitext(os.path.basename(pdf_path))
+    if ext.lower() != ".pdf":
+        return None
+
+    raw_text = None
+    try:
+        import pypdf
+        reader = pypdf.PdfReader(pdf_path)
+        pages = [(pg.extract_text() or "").strip() for pg in reader.pages]
+        raw_text = "\x0c".join(pages)
+    except Exception:
+        raw_text = None
+
+    if raw_text is None:
+        pdftotext_bin = shutil.which("pdftotext")
+        if not pdftotext_bin:
+            raise RuntimeError("Install poppler-utils (pdftotext) or pypdf to extract text from PDFs.")
+        res = subprocess.run([pdftotext_bin, pdf_path, "-"], capture_output=True, text=True)
+        if res.returncode != 0:
+            raise RuntimeError(res.stderr.strip() or "pdftotext failed to read the PDF.")
+        raw_text = res.stdout
+
+    pages_clean = [p.replace("\r\n", "\n").replace("\r", "\n").strip() for p in raw_text.split("\x0c")]
+    pages_clean = [p for p in pages_clean if p]
+    body = "\n\n---\n\n".join(pages_clean)
+    md_out = f"# {stem}\n\n{body}\n" if body else f"# {stem}\n"
+
+    if dest_dir is None:
+        md_path = os.path.splitext(pdf_path)[0] + ".md"
+        if os.path.exists(md_path) and not overwrite:
+            return None
+    else:
+        os.makedirs(dest_dir, exist_ok=True)
+        md_path = os.path.join(dest_dir, f"{stem}.md")
+        if os.path.exists(md_path) and not overwrite:
+            n = 2
+            while os.path.exists(os.path.join(dest_dir, f"{stem}_{n}.md")):
+                n += 1
+            md_path = os.path.join(dest_dir, f"{stem}_{n}.md")
+    atomic_write_text(md_path, md_out)
+    return md_path
+
+
+def _sanitize_section_filename(raw_title, fallback="Section"):
+    clean = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', " ", str(raw_title or "")).strip()
+    clean = re.sub(r"\s+", " ", clean).strip(" .")
+    return (clean[:64].strip() if clean else fallback)
+
+
+def split_markdown_by_headings(md_text, dest_dir, split_level=1, fallback_stem="Chapter"):
+    """Split Markdown on # (or # and ##) headings outside fenced code blocks into numbered .md files."""
+    os.makedirs(dest_dir, exist_ok=True)
+    lvl = 2 if int(split_level) >= 2 else 1
+    heading_re = re.compile(rf"^#{{1,{lvl}}}\s+(.+)$")
+
+    preamble = []
+    sections = []  # list of (title, [lines])
+    cur_title = None
+    cur_lines = []
+    in_code = False
+
+    for line in (md_text or "").splitlines():
+        if line.strip().startswith("```"):
+            in_code = not in_code
+        m = heading_re.match(line) if not in_code else None
+        if m:
+            if cur_title is not None:
+                sections.append((cur_title, cur_lines))
+            cur_title = m.group(1).strip()
+            cur_lines = [line]
+        else:
+            if cur_title is None:
+                preamble.append(line)
+            else:
+                cur_lines.append(line)
+    if cur_title is not None:
+        sections.append((cur_title, cur_lines))
+
+    def _unique_path(base_name):
+        p = os.path.join(dest_dir, f"{base_name}.md")
+        n = 2
+        while os.path.exists(p):
+            p = os.path.join(dest_dir, f"{base_name}_{n}.md")
+            n += 1
+        return p
+
+    if len(sections) < 2:
+        out_p = _unique_path(_sanitize_section_filename(fallback_stem, "Chapter"))
+        atomic_write_text(out_p, md_text or "")
+        return [out_p]
+
+    created = []
+    pre_txt = "\n".join(preamble).strip()
+    if pre_txt:
+        pre_p = _unique_path("00_Frontmatter")
+        atomic_write_text(pre_p, pre_txt + "\n")
+        created.append(pre_p)
+
+    for idx, (title, lines) in enumerate(sections, 1):
+        safe_t = _sanitize_section_filename(title, f"Section {idx}")
+        out_p = _unique_path(f"{idx:02d}_{safe_t}")
+        atomic_write_text(out_p, "\n".join(lines).rstrip() + "\n")
+        created.append(out_p)
+    return created
+
+
+def export_project_zip(root_folder, zip_path):
+    """Create a compressed .zip backup of the entire project (docs, images, .notes, metadata)."""
+    root_abs = os.path.abspath(root_folder)
+    zip_abs = os.path.abspath(zip_path)
+    parent = os.path.dirname(zip_abs)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    count = 0
+    skip_dirs = {".git", "__pycache__"}
+    with zipfile.ZipFile(zip_abs, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for dp, dns, fns in os.walk(root_abs):
+            dns[:] = sorted([d for d in dns if d not in skip_dirs])
+            for fn in sorted(fns):
+                if fn.endswith(".tmp"):
+                    continue
+                fp = os.path.join(dp, fn)
+                if os.path.abspath(fp) == zip_abs:
+                    continue
+                arcname = os.path.relpath(fp, root_abs)
+                zf.write(fp, arcname)
+                count += 1
+    return count
