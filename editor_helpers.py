@@ -15,6 +15,8 @@ from exporter import (
     import_document_to_md, scan_and_import_folder, split_markdown_by_headings,
 )
 from formatting import INLINE_MARKER_RE, parse_block
+from inline_images import save_qimage_to_project
+from modes import get_mode_cfg
 from themes import THEMES
 
 TIMELINE_MODES = ("book", "campaign", "screenplay", "short_story", "narrative")
@@ -238,6 +240,9 @@ class EditorActionsMixin:
                 top_m, bot_m, indent = 10.0, 4.0, 0.0
             else:
                 top_m, bot_m, indent = 0.0, 4.0, 0.0
+
+        if hasattr(self, "editor") and hasattr(self.editor, "inline_image_extra_margin"):
+            bot_m += self.editor.inline_image_extra_margin(block)
 
         bf = block.blockFormat()
         lh_type = QTextBlockFormat.LineHeightTypes.ProportionalHeight.value
@@ -494,6 +499,7 @@ class EditorActionsMixin:
 
 
     def toggle_read_mode(self, checked):
+        was_read = bool(getattr(self, "_read_mode", False))
         self._read_mode = bool(checked)
         if hasattr(self, "read_mode_btn"):
             self.read_mode_btn.blockSignals(True)
@@ -510,7 +516,70 @@ class EditorActionsMixin:
             self.read_mode_act.blockSignals(False)
         if hasattr(self, "wiki_nav_bar"):
             self.wiki_nav_bar.setVisible(self._read_mode and self.app_mode == "wiki")
+        # Widen reader column in Wiki Reading Mode so tables/diagrams breathe
+        target_max_w = max(self.editor_max_width, 960) if (self._read_mode and self.app_mode == "wiki") else self.editor_max_width
+        if hasattr(self, "preview_browser"):
+            self.preview_browser.setMaximumWidth(target_max_w)
+        if hasattr(self, "editor_stack"):
+            self.editor_stack.setMaximumWidth(target_max_w)
         if self._read_mode:
+            if not was_read:
+                if getattr(self, "_read_mode_saved_notes_visible", None) is None:
+                    self._read_mode_saved_notes_visible = bool(getattr(self, "_show_notes_pane", True))
+                if hasattr(self, "splitter") and getattr(self, "_read_mode_saved_splitter_sizes", None) is None:
+                    cur_sz = list(self.splitter.sizes())
+                    if sum(cur_sz) > 0:
+                        self._read_mode_saved_splitter_sizes = cur_sz
+                # Auto-hide Notes panel in Reading Mode (unless popped into companion window)
+                if getattr(self, "_show_notes_pane", False) and self.panel_layout.get("notes") != "companion":
+                    self._show_notes_pane = False
+                    if hasattr(self, "toggle_notes_act"):
+                        self.toggle_notes_act.blockSignals(True)
+                        self.toggle_notes_act.setChecked(False)
+                        self.toggle_notes_act.blockSignals(False)
+                    if hasattr(self, "notes_pane_btn"):
+                        self.notes_pane_btn.blockSignals(True)
+                        self.notes_pane_btn.setChecked(False)
+                        self.notes_pane_btn.blockSignals(False)
+                    self._apply_panel_layout(save=False)
+            # Compact the Topics/Pages sidebar into a slim quick-explore panel
+            if hasattr(self, "left_hdr"):
+                self.left_hdr.setText("EXPLORE")
+            if hasattr(self, "outline_btn"):
+                self.outline_btn.setVisible(self.tracker is not None and self.app_mode != "wiki")
+            if hasattr(self, "left_btn_bar"):
+                self.left_btn_bar.setVisible(False)
+            if hasattr(self, "tree"):
+                self.tree.setHeaderHidden(True)
+                self.tree.setColumnHidden(1, True)
+                self.tree.setColumnHidden(2, True)
+            if hasattr(self, "splitter") and hasattr(self, "left_box") and not self.left_box.isHidden():
+                total_w = self.splitter.width() if self.splitter.width() > 200 else max(900, self.width())
+                compact_w = min(185, max(145, int(total_w * 0.15)))
+                sizes = []
+                center_idx = -1
+                side_sum = 0
+                for idx in range(self.splitter.count()):
+                    w = self.splitter.widget(idx)
+                    if w is self.center_box:
+                        center_idx = idx
+                        sizes.append(0)
+                    elif w.isHidden():
+                        sizes.append(0)
+                    elif w is self.left_box:
+                        sizes.append(compact_w)
+                        side_sum += compact_w
+                    else:
+                        cur_w = max(140, w.width())
+                        sizes.append(cur_w)
+                        side_sum += cur_w
+                if center_idx != -1:
+                    sizes[center_idx] = max(360, total_w - side_sum)
+                    self._restoring_splitters = True
+                    try:
+                        self.splitter.setSizes(sizes)
+                    finally:
+                        self._restoring_splitters = False
             if self._corkboard_mode:
                 self.toggle_corkboard_mode(False)
             self._refresh_read_preview()
@@ -519,7 +588,40 @@ class EditorActionsMixin:
             if hasattr(self, "_update_wiki_nav_ui"):
                 self._update_wiki_nav_ui()
         else:
+            if hasattr(self, "left_hdr"):
+                self.left_hdr.setText(get_mode_cfg(self.app_mode)["sidebar_header"])
+            if hasattr(self, "outline_btn"):
+                self.outline_btn.setVisible(self.tracker is not None)
+            if hasattr(self, "left_btn_bar"):
+                self.left_btn_bar.setVisible(True)
+            if hasattr(self, "tree"):
+                self.tree.setHeaderHidden(False)
+            saved_notes = getattr(self, "_read_mode_saved_notes_visible", None)
+            if saved_notes is not None:
+                self._read_mode_saved_notes_visible = None
+                self._show_notes_pane = bool(saved_notes)
+                if hasattr(self, "toggle_notes_act"):
+                    self.toggle_notes_act.blockSignals(True)
+                    self.toggle_notes_act.setChecked(self._show_notes_pane)
+                    self.toggle_notes_act.blockSignals(False)
+                if hasattr(self, "notes_pane_btn"):
+                    self.notes_pane_btn.blockSignals(True)
+                    self.notes_pane_btn.setChecked(self._show_notes_pane)
+                    self.notes_pane_btn.blockSignals(False)
+                self._apply_panel_layout(save=False)
+            saved_sz = getattr(self, "_read_mode_saved_splitter_sizes", None)
+            self._read_mode_saved_splitter_sizes = None
+            if saved_sz and hasattr(self, "splitter") and len(saved_sz) == self.splitter.count() and sum(saved_sz) > 0:
+                self._restoring_splitters = True
+                try:
+                    self.splitter.setSizes(saved_sz)
+                finally:
+                    self._restoring_splitters = False
             self.editor_stack.setCurrentWidget(self.editor)
+            if hasattr(self, "_update_responsive_panels"):
+                self._update_responsive_panels()
+        self._apply_format_bar_visibility()
+        self._sync_format_bar_minimized_ui()
 
 
     def insert_markdown_table(self):
@@ -537,10 +639,12 @@ class EditorActionsMixin:
         self.editor.setFocus()
 
 
-    def _insert_image_from_path(self, src_path):
+    def _insert_image_from_path(self, src_path, target_editor=None, doc_full_path=None):
         if not self.tracker or not src_path or not os.path.isfile(src_path):
             return None
-        base_dir = os.path.dirname(self.current_full_path) if self.current_full_path else self.tracker.root_folder
+        ed = target_editor or self.editor
+        cur_full = doc_full_path if doc_full_path is not None else self.current_full_path
+        base_dir = os.path.dirname(cur_full) if cur_full else self.tracker.root_folder
         img_dir = os.path.join(self.tracker.root_folder, "images")
         os.makedirs(img_dir, exist_ok=True)
         fname = os.path.basename(src_path)
@@ -554,11 +658,36 @@ class EditorActionsMixin:
             shutil.copy2(src_path, dst_path)
         rel_link = os.path.relpath(dst_path, base_dir).replace("\\", "/")
         alt = os.path.splitext(os.path.basename(dst_path))[0].replace("_", " ").replace("-", " ")
-        self.editor.textCursor().insertText(f"![{alt}]({rel_link})")
+        ed.textCursor().insertText(f"![{alt}]({rel_link})")
         self._refresh_ref_combo()
         if self._read_mode:
             self._refresh_read_preview()
-        self.editor.setFocus()
+        if ed is self.editor:
+            self._sync_current_block_alignment()
+        ed.viewport().update()
+        ed.setFocus()
+        return dst_path
+
+
+    def _insert_image_from_qimage(self, qimage, target_editor=None, doc_full_path=None):
+        if not self.tracker or qimage is None or qimage.isNull():
+            return None
+        ed = target_editor or self.editor
+        cur_full = doc_full_path if doc_full_path is not None else self.current_full_path
+        base_dir = os.path.dirname(cur_full) if cur_full else self.tracker.root_folder
+        dst_path, rel_link = save_qimage_to_project(qimage, self.tracker.root_folder, base_dir=base_dir)
+        if not dst_path:
+            return None
+        ed.textCursor().insertText(f"![Pasted image]({rel_link})")
+        self._refresh_ref_combo()
+        if self._read_mode:
+            self._refresh_read_preview()
+        if ed is self.editor:
+            self._sync_current_block_alignment()
+        ed.viewport().update()
+        ed.setFocus()
+        if hasattr(self, "statusBar") and self.statusBar() is not None:
+            self.statusBar().showMessage(f"Saved pasted image -> {rel_link}", 4000)
         return dst_path
 
 
@@ -594,11 +723,12 @@ class EditorActionsMixin:
         if not hasattr(self, "format_bar_items"):
             return
         cfg = self.format_bar_items
+        in_read = bool(getattr(self, "_read_mode", False))
         show_ch = bool(cfg.get("chapters_btn", True))
-        show_hd = bool(cfg.get("headings", True))
-        show_al = bool(cfg.get("alignment", True))
-        show_ib = bool(cfg.get("inline_basic", True))
-        show_bl = bool(cfg.get("inline_blocks", True))
+        show_hd = (not in_read) and bool(cfg.get("headings", True))
+        show_al = (not in_read) and bool(cfg.get("alignment", True))
+        show_ib = (not in_read) and bool(cfg.get("inline_basic", True))
+        show_bl = (not in_read) and bool(cfg.get("inline_blocks", True))
         if hasattr(self, "left_pane_btn"):
             self.left_pane_btn.setVisible(show_ch)
         if hasattr(self, "style_btns"):
@@ -624,7 +754,7 @@ class EditorActionsMixin:
         if hasattr(self, "split_btn"):
             self.split_btn.setVisible(bool(cfg.get("split_btn", True)))
         if hasattr(self, "styles_cfg_btn"):
-            self.styles_cfg_btn.setVisible(bool(cfg.get("styles_btn", True)))
+            self.styles_cfg_btn.setVisible((not in_read) and bool(cfg.get("styles_btn", True)))
         if hasattr(self, "notes_pane_btn"):
             self.notes_pane_btn.setVisible(bool(cfg.get("notes_btn", True)))
         if hasattr(self, "timeline_pane_btn"):
@@ -634,6 +764,10 @@ class EditorActionsMixin:
 
     def _sync_format_bar_minimized_ui(self):
         if not hasattr(self, "format_bar_strip"):
+            return
+        if getattr(self, "_read_mode", False) and self.app_mode == "wiki":
+            self.format_bar.setVisible(False)
+            self.format_bar_strip.setVisible(False)
             return
         if not self.format_bar_minimized:
             self.format_bar.setVisible(self.tracker is not None)

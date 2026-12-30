@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
     QTextBrowser, QVBoxLayout,
 )
 
-from edition import PROFILE
+from edition import IS_PUBLIC, PROFILE
 from formatting import render_markdown_preview_html
 from themes import THEMES
 
@@ -277,6 +277,130 @@ class UpdateDownloadWorker(QThread):
             self.failed.emit(str(exc))
 
 
+_PERSONAL_CHANGELOG_KEYWORDS = (
+    "spotify", "massey", "sardinia", "zaireyt", "cachyos", "bazzite",
+    "gdrive:", "quirepersonal",
+)
+
+
+def _filter_public_changelog_section(lines):
+    """Drop bullets (and indented continuations) mentioning personal-only items, and prune empty ### headers."""
+    kept = []
+    skip_indent = None
+    for line in lines:
+        stripped = line.lstrip()
+        indent = len(line) - len(stripped)
+        if skip_indent is not None:
+            if stripped == "":
+                skip_indent = None
+                kept.append(line)
+                continue
+            if indent > skip_indent:
+                continue
+            skip_indent = None
+        if re.match(r"^[-*]\s+", stripped):
+            low = stripped.lower()
+            if any(kw in low for kw in _PERSONAL_CHANGELOG_KEYWORDS):
+                skip_indent = indent
+                continue
+        kept.append(line)
+
+    # Prune ### subheadings that ended up with no bullet items beneath them.
+    pruned = []
+    i = 0
+    while i < len(kept):
+        line = kept[i]
+        if line.lstrip().startswith("### "):
+            j = i + 1
+            has_content = False
+            while j < len(kept) and not kept[j].lstrip().startswith("### ") and not kept[j].lstrip().startswith("## "):
+                if kept[j].strip():
+                    has_content = True
+                    break
+                j += 1
+            if not has_content:
+                i = j
+                continue
+        pruned.append(line)
+        i += 1
+    return pruned
+
+
+def load_changelog_markdown(is_public=None, base_dir=None):
+    """Load and clean CHANGELOG.md for in-app display."""
+    releases_url = f"{PROFILE['repo_url'].rstrip('/')}/releases"
+    fallback = (
+        f"# {PROFILE['app_name']} Release Notes\n\n"
+        f"No local `CHANGELOG.md` was bundled with this build.\n\n"
+        f"View all release notes on GitHub: {releases_url}\n"
+    )
+    candidates = []
+    if base_dir:
+        candidates.append(os.path.join(base_dir, "CHANGELOG.md"))
+    else:
+        meipass = getattr(sys, "_MEIPASS", None)
+        here = os.path.dirname(os.path.abspath(__file__))
+        if meipass:
+            candidates.append(os.path.join(meipass, "CHANGELOG.md"))
+        candidates.append(os.path.join(here, "CHANGELOG.md"))
+
+    raw = None
+    for path in candidates:
+        if os.path.isfile(path):
+            try:
+                with open(path, "r", encoding="utf-8", errors="replace") as f:
+                    raw = f.read()
+                break
+            except OSError:
+                continue
+    if not raw:
+        return fallback
+
+    public = IS_PUBLIC if is_public is None else bool(is_public)
+    is_frozen = bool(getattr(sys, "_MEIPASS", None))
+
+    # Strip the top internal blockquote line
+    cleaned_lines = [
+        ln for ln in raw.splitlines()
+        if not ln.lstrip().startswith("> Tracks all major and minor changes")
+    ]
+
+    # Split into preamble + ## sections
+    preamble = []
+    sections = []
+    cur_header = None
+    cur_body = []
+    for ln in cleaned_lines:
+        if ln.startswith("## "):
+            if cur_header is not None:
+                sections.append((cur_header, cur_body))
+            cur_header = ln
+            cur_body = []
+        elif cur_header is None:
+            preamble.append(ln)
+        else:
+            cur_body.append(ln)
+    if cur_header is not None:
+        sections.append((cur_header, cur_body))
+
+    out_lines = list(preamble)
+    for hdr, body in sections:
+        if "unreleased" in hdr.lower():
+            has_bullets = any(re.match(r"^\s*[-*]\s+", ln) for ln in body)
+            if not has_bullets or is_frozen:
+                continue
+        if public:
+            body = _filter_public_changelog_section(body)
+        if not any(ln.strip() for ln in body):
+            continue
+        out_lines.append(hdr)
+        out_lines.extend(body)
+
+    text = "\n".join(out_lines)
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
+    return text or fallback
+
+
 class UpdateDialog(QDialog):
     def __init__(self, parent, current_version, release_info, on_restart_apply=None):
         super().__init__(parent)
@@ -405,3 +529,53 @@ class UpdateDialog(QDialog):
         if self._dl_worker is not None and self._dl_worker.isRunning():
             self._dl_worker.wait(500)
         super().closeEvent(event)
+
+
+class WhatsChangedDialog(QDialog):
+    """Offline viewer showing release notes from bundled CHANGELOG.md."""
+
+    def __init__(self, parent, current_version, markdown_text=None):
+        super().__init__(parent)
+        self.setWindowTitle(f"What's Changed — {PROFILE['app_name']}")
+        self.resize(680, 540)
+
+        lay = QVBoxLayout(self)
+        hdr = QLabel(f"<b>{PROFILE['app_name']} v{current_version} — What's Changed</b>")
+        hdr.setStyleSheet("font-size: 13px; padding-bottom: 4px;")
+        hdr.setWordWrap(True)
+        lay.addWidget(hdr)
+
+        theme_name = getattr(parent, "current_theme", "")
+        theme = THEMES.get(theme_name) or next(iter(THEMES.values()))
+        self.notes_view = QTextBrowser()
+        self.notes_view.setOpenExternalLinks(True)
+        self.notes_view.setFrameShape(QFrame.StyledPanel)
+        self.notes_view.document().setDocumentMargin(10)
+        self.notes_view.setStyleSheet(
+            f"QTextBrowser {{ background-color: {theme.get('bg_editor', '#1e1e2e')}; "
+            f"color: {theme.get('text', '#cdd6f4')}; "
+            f"border: 1px solid {theme.get('border', '#45475a')}; border-radius: 4px; }}"
+        )
+        md = markdown_text if markdown_text is not None else load_changelog_markdown()
+        self.notes_view.setHtml(
+            render_markdown_preview_html(
+                md,
+                theme=theme,
+                font_family="Sans-Serif",
+                font_size="10pt",
+                padding="8px 12px",
+            )
+        )
+        lay.addWidget(self.notes_view, 1)
+
+        btn_row = QHBoxLayout()
+        self.btn_releases = QPushButton("Open Releases on GitHub")
+        self.btn_releases.clicked.connect(
+            lambda: QDesktopServices.openUrl(QUrl(f"{PROFILE['repo_url'].rstrip('/')}/releases"))
+        )
+        self.btn_close = QPushButton("Close")
+        self.btn_close.clicked.connect(self.accept)
+        btn_row.addWidget(self.btn_releases)
+        btn_row.addStretch(1)
+        btn_row.addWidget(self.btn_close)
+        lay.addLayout(btn_row)

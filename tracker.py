@@ -225,6 +225,10 @@ class ProjectTracker:
         self.data["chapter_order"] = full_order
         self.save()
 
+    def set_chapter_order(self, ordered_paths):
+        self.data["chapter_order"] = list(ordered_paths)
+        self.save()
+
     def is_ignored(self, rel_path):
         return rel_path in self.data.get("ignored_files", [])
 

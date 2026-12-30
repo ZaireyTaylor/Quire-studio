@@ -32,13 +32,21 @@ from exporter import (
     export_project_zip, extract_pdf_text_to_md, import_document_to_md, import_odt_to_md,
     preview_print, print_document, scan_and_import_folder, split_markdown_by_headings,
 )
-from backup import CloudBackupWorker, RCLONE_FILTER_ARGS
+from backup import (
+    CloudBackupWorker, RCLONE_FILTER_ARGS, RcloneDryRunWorker, RcloneReconnectWorker,
+    extract_rclone_remote_name, is_rclone_auth_error, resolve_project_backup_target,
+)
 from checker import SpellHighlighter, add_custom_word, check_word_capitalization, get_minor_autocorrect, get_suggestions, is_unknown_word, load_custom_words, load_project_lore_words, select_word_span_at
 from formatting import DEFAULT_TEXT_STYLES, INLINE_MARKER_RE, STYLE_PRESETS, format_apa7_intext, format_apa7_reference, format_block, normalize_text_styles, parse_block, render_markdown_preview_html, strip_inline_markers
 from antigrav_bridge import AntigravityReviewDialog
 from bug_reporter import BugReportDialog, install_crash_logger
 from corkboard_view import CorkboardWidget
-from updater import UpdateCheckWorker, UpdateDialog, fetch_latest_release, is_newer_version
+from continuous_view import ContinuousViewWidget
+from help_guide import HelpGuideMixin
+from inline_images import MarkdownImageTextEdit
+from panel_layout import PanelLayoutMixin
+from workspace_tabs import WorkspaceTabsMixin
+from updater import UpdateCheckWorker, UpdateDialog, WhatsChangedDialog, fetch_latest_release, is_newer_version, load_changelog_markdown
 from studio_tools import (
     BacklinksTagsDialog, ContinuityLookupDialog, FindReplaceDialog, MarkerNavigatorDialog,
     ProjectSearchDialog, ProseCheckDialog, SnapshotDialog, SourceLibraryDialog, SpellCheckDialog,
@@ -125,7 +133,43 @@ class _ExpandingActiveTabBar(QTabBar):
         return QSize(min(sz.width(), avail), sz.height())
 
 
-class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin):
+class _HorizontalScrollArea(QScrollArea):
+    """QScrollArea that translates vertical wheel scrolling into horizontal scrolling and grows only when needed."""
+
+    def __init__(self, base_height=34, bar_extra=6, parent=None):
+        super().__init__(parent)
+        self._base_height = int(base_height)
+        self._bar_extra = int(bar_extra)
+        self.setFrameShape(QFrame.NoFrame)
+        self.setWidgetResizable(True)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.setMinimumWidth(0)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.horizontalScrollBar().rangeChanged.connect(self._sync_bar_height)
+        self._sync_bar_height()
+
+    def _sync_bar_height(self, _min=0, _max=0):
+        need_bar = self.horizontalScrollBar().maximum() > 0
+        target = self._base_height + (self._bar_extra if need_bar else 0)
+        if self.height() != target or self.minimumHeight() != target:
+            self.setFixedHeight(target)
+
+    def wheelEvent(self, event):
+        ad = event.angleDelta()
+        delta = ad.x() if ad.x() != 0 else ad.y()
+        sb = self.horizontalScrollBar()
+        if delta != 0 and sb.maximum() > 0:
+            step = int(round(-delta / 3))
+            if step == 0:
+                step = -20 if delta > 0 else 20
+            sb.setValue(sb.value() + step)
+            event.accept()
+            return
+        super().wheelEvent(event)
+
+
+class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTabsMixin, PanelLayoutMixin, HelpGuideMixin):
     def _save_cfg(self, updates):
         save_cfg(updates)
 
@@ -178,6 +222,14 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin):
             self.streak_min_words = DEFAULT_STREAK_MIN_WORDS
         self.backup_remote = cfg.get("backup_remote", "")
         self.backup_on_exit = bool(cfg.get("backup_on_exit", False))
+        self.backup_per_project_subfolder = bool(cfg.get("backup_per_project_subfolder", True))
+        raw_pbr = cfg.get("project_backup_remotes", {})
+        self.project_backup_remotes = dict(raw_pbr) if isinstance(raw_pbr, dict) else {}
+        self._reconnect_worker = None
+        self._dry_run_worker = None
+        self._current_file_mtime = None
+        self._recent_opened_rels = []
+        self.seen_mode_tips = set(cfg.get("seen_mode_tips", []) if isinstance(cfg.get("seen_mode_tips"), list) else [])
 
         self.tracker = None
         self.current_rel_path = None
@@ -208,11 +260,16 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin):
         self._wiki_nav_back = []
         self._wiki_nav_fwd = []
         self._wiki_nav_guard = False
+        self._wiki_scroll_memory = {}
+        self._wiki_file_cache = {}
+        self._read_mode_saved_notes_visible = None
+        self._read_mode_saved_splitter_sizes = None
         self.show_spotify_bar = bool(cfg.get("show_spotify_bar", True))
         self.spotify_bar = None
         self._last_edit_pos = None
         self.typewriter_mode = bool(cfg.get("typewriter_mode", False))
         self.dim_paragraphs = bool(cfg.get("dim_paragraphs", False))
+        self.show_inline_images = bool(cfg.get("show_inline_images", True))
         self._saved_splitter_ratios = cfg.get("splitter_ratios") if isinstance(cfg.get("splitter_ratios"), list) else None
         self._saved_v_ratio = float(cfg["v_splitter_ratio"]) if isinstance(cfg.get("v_splitter_ratio"), (int, float)) else None
         self._restoring_splitters = False
@@ -238,6 +295,7 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin):
         self._update_worker = None
         self._read_mode = False
         self._corkboard_mode = False
+        self._continuous_mode = False
         self._editor_zoom_delta = 0
         self.recent_projects = cfg.get("recent_projects", []) if isinstance(cfg.get("recent_projects"), list) else []
         raw_enabled = cfg.get("enabled_modes")
@@ -328,7 +386,14 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin):
         self._rebuild_recent_projects_menu()
         mode_sub = self.file_menu.addMenu("Switch Mode")
         self.mode_actions = {}
+        core_added = False
+        extra_sep_added = False
         for m_id in MODE_ORDER:
+            if m_id not in CORE_MODES and core_added and not extra_sep_added:
+                mode_sub.addSeparator()
+                extra_sep_added = True
+            if m_id in CORE_MODES:
+                core_added = True
             m_cfg = MODES[m_id]
             act = QAction(m_cfg["menu_label"], self, checkable=True, checked=(self.app_mode == m_id))
             act.triggered.connect(lambda checked=False, mid=m_id: self.switch_mode(mid))
@@ -349,25 +414,31 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin):
         self.act_rename_item = manage_sub.addAction("Rename Current Chapter...", self.rename_current_item)
         manage_sub.addAction("Duplicate Current Document", lambda: self.duplicate_item_by_rel(self.current_rel_path) if self.current_rel_path else None)
         self.act_delete_item = manage_sub.addAction("Delete Current Chapter...", self.delete_current_item)
-        manage_sub.addSeparator()
-        self.act_import_odt = manage_sub.addAction("Convert Folder Files to .md (.docx, .odt, .rtf...)...", self.import_existing_odts)
-        self.act_import_files = manage_sub.addAction("Import External Files to .md...", self.import_external_files)
-        self.act_extract_pdf = manage_sub.addAction("Extract Text from PDF...", self.extract_pdf_dialog)
+
+        import_sub = self.file_menu.addMenu("Import && Convert")
+        self.act_import_files = import_sub.addAction("Import External Files to .md...", self.import_external_files)
+        self.act_import_odt = import_sub.addAction("Convert Folder Files to .md (.docx, .odt, .rtf...)...", self.import_existing_odts)
+        self.act_extract_pdf = import_sub.addAction("Extract Text from PDF...", self.extract_pdf_dialog)
 
         self.act_save_now = self.file_menu.addAction("Save Current Chapter Now", lambda: self.save_current_chapter(show_toast_msg=True), QKeySequence(sc["save_now"]))
-        self.act_snapshots = self.file_menu.addAction("Chapter Snapshots...", self.open_snapshots_dialog)
-        self.act_trash = self.file_menu.addAction("Trash / Restore Deleted...", self.open_trash_dialog)
-        self.act_git_checkpoints = self.file_menu.addAction("Git Checkpoints...", self.open_git_checkpoints_dialog)
         self.file_menu.addSeparator()
+
+        history_sub = self.file_menu.addMenu("History && Recovery")
+        self.act_snapshots = history_sub.addAction("Chapter Snapshots...", self.open_snapshots_dialog)
+        self.act_trash = history_sub.addAction("Trash / Restore Deleted...", self.open_trash_dialog)
+        self.act_git_checkpoints = history_sub.addAction("Git Checkpoints...", self.open_git_checkpoints_dialog)
 
         export_sub = self.file_menu.addMenu("Export && Print")
         self.act_export = export_sub.addAction("Export...", lambda: self.open_export_dialog(), QKeySequence(sc["export"]))
         self.act_print_preview = export_sub.addAction("Print Preview...", self.open_print_preview)
         self.act_print = export_sub.addAction("Print...", self.open_print_dialog)
-        export_sub.addSeparator()
-        export_sub.addAction("Export Project Backup (.zip)...", self.export_project_backup_zip)
+
+        backup_sub = self.file_menu.addMenu("Backup")
+        self.act_bkp = backup_sub.addAction(f"Backup to Cloud Now\t{sc['backup_now']}", lambda: self.run_cloud_backup(False))
+        self.act_bkp_dry_run = backup_sub.addAction("Preview Cloud Backup (Dry Run)...", lambda: self.preview_cloud_backup_dry_run())
+        backup_sub.addAction("Export Project Backup (.zip)...", self.export_project_backup_zip)
+
         self.file_menu.addAction("Open Project Folder in File Manager", self.open_project_in_file_manager)
-        self.act_bkp = self.file_menu.addAction(f"Backup to Cloud Now\t{sc['backup_now']}", lambda: self.run_cloud_backup(False))
         QApplication.instance().installEventFilter(self)
         self.file_menu.addSeparator()
         self.act_prefs = self.file_menu.addAction("Preferences...", self.open_preferences, QKeySequence(sc["preferences"]))
@@ -379,29 +450,25 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin):
         self.act_find_doc = find_sub.addAction("In Current Document...", self.open_find_bar, QKeySequence(sc["find_in_doc"]))
         self.act_find = find_sub.addAction("Across Project (Replace)...", self.open_find_replace, QKeySequence(sc["find_replace"]))
         self.act_project_search = find_sub.addAction("Search Across Project (Snippets)...", self.open_project_search, QKeySequence("Ctrl+Shift+H"))
-        write_menu.addSeparator()
-        self.act_timeline = write_menu.addAction("Story Timeline...", self.open_story_timeline, QKeySequence(sc["story_timeline"]))
-        self.act_insert_wikilink = write_menu.addAction("Insert [[Wiki-Link]]...", self.open_wiki_link_inserter, QKeySequence("Ctrl+K"))
         insert_sub = write_menu.addMenu("Insert")
+        self.act_insert_wikilink = insert_sub.addAction("[[Wiki-Link]]...", self.open_wiki_link_inserter, QKeySequence("Ctrl+K"))
         self.act_insert_table = insert_sub.addAction("Markdown Table...", self.open_table_builder)
         self.act_insert_image = insert_sub.addAction("Image File...", self.insert_local_image)
         self.act_insert_footnote = insert_sub.addAction("Footnote ([^1])", self.insert_footnote)
         insert_sub.addAction("Scene Break (---)", self.insert_scene_break)
+        write_menu.addSeparator()
+
+        links_sub = write_menu.addMenu("Links && Research")
+        self.act_lookup = links_sub.addAction("Continuity && Research Lookup...", self.open_continuity_lookup, QKeySequence(sc["lookup"]))
+        self.act_backlinks = links_sub.addAction("Backlinks && #Tags...", self.open_backlinks_tags_dialog)
+        self.act_link_map = links_sub.addAction("Local Link Map...", self.open_local_link_map_dialog)
+        self.act_vault_health = links_sub.addAction("Vault Health (Broken Links && Orphans)...", self.open_vault_health_dialog)
+        links_sub.addSeparator()
+        self.act_markers = links_sub.addAction("Draft Markers && Comments...", self.open_marker_navigator, QKeySequence(sc["markers"]))
+
+        self.act_timeline = write_menu.addAction("Story Timeline...", self.open_story_timeline, QKeySequence(sc["story_timeline"]))
         if _HAS_SARDINIA_MAP:
             self.act_sardinia_map = write_menu.addAction("Sardinia 1347 Story Map...", self.open_sardinia_map, QKeySequence("Ctrl+Shift+Y"))
-        self.act_lookup = write_menu.addAction("Continuity && Research Lookup...", self.open_continuity_lookup, QKeySequence(sc["lookup"]))
-        self.act_backlinks = write_menu.addAction("Backlinks && #Tags...", self.open_backlinks_tags_dialog)
-        self.act_vault_health = write_menu.addAction("Vault Health (Broken Links && Orphans)...", self.open_vault_health_dialog)
-        self.act_link_map = write_menu.addAction("Local Link Map...", self.open_local_link_map_dialog)
-        tts_sub = write_menu.addMenu("Read Aloud (TTS)")
-        self.act_tts_speak = tts_sub.addAction("Read Selection / From Cursor", self.read_aloud_current)
-        self.act_tts_stop = tts_sub.addAction("Stop Reading", self.stop_read_aloud)
-        lock_sub = write_menu.addMenu("Privacy && File Lock")
-        self.act_encrypt_file = lock_sub.addAction("Encrypt / Lock Current File...", self.encrypt_current_file)
-        self.act_decrypt_file = lock_sub.addAction("Remove Encryption from Current File...", self.remove_current_file_encryption)
-        self.act_lock_session = lock_sub.addAction("Lock All Unlocked Files Now", self.lock_all_unlocked_files)
-        self.act_copy_html = write_menu.addAction("Copy as Clean HTML", self.copy_as_clean_html)
-        self.act_markers = write_menu.addAction("Draft Markers && Comments...", self.open_marker_navigator, QKeySequence(sc["markers"]))
 
         self.academic_menu = write_menu.addMenu(PROFILE["academic_menu"])
         self.act_sources = self.academic_menu.addAction("Lecture Notes && Source Library...", self.open_source_library, QKeySequence(sc["source_library"]))
@@ -432,6 +499,15 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin):
         self.auto_minor_correct_act.triggered.connect(self.toggle_auto_minor_correct)
         proof_sub.addAction(self.auto_minor_correct_act)
 
+        tts_sub = write_menu.addMenu("Read Aloud (TTS)")
+        self.act_tts_speak = tts_sub.addAction("Read Selection / From Cursor", self.read_aloud_current)
+        self.act_tts_stop = tts_sub.addAction("Stop Reading", self.stop_read_aloud)
+        lock_sub = write_menu.addMenu("Privacy && File Lock")
+        self.act_encrypt_file = lock_sub.addAction("Encrypt / Lock Current File...", self.encrypt_current_file)
+        self.act_decrypt_file = lock_sub.addAction("Remove Encryption from Current File...", self.remove_current_file_encryption)
+        self.act_lock_session = lock_sub.addAction("Lock All Unlocked Files Now", self.lock_all_unlocked_files)
+        self.act_copy_html = write_menu.addAction("Copy as Clean HTML", self.copy_as_clean_html)
+
         # 3. Goals
         goals_menu = menubar.addMenu("&Goals")
         self.act_sprint = goals_menu.addAction("Start / Stop Writing Sprint...", self.toggle_sprint, QKeySequence(sc["toggle_sprint"]))
@@ -447,6 +523,46 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin):
 
         # 4. View
         view_menu = menubar.addMenu("&View")
+        self.read_mode_act = QAction("Reading / Preview Mode", self, checkable=True, checked=False)
+        self.read_mode_act.setShortcut(QKeySequence("Ctrl+Shift+V"))
+        self.read_mode_act.triggered.connect(self.toggle_read_mode)
+        view_menu.addAction(self.read_mode_act)
+        self.corkboard_act = QAction("Corkboard / Synopsis Cards", self, checkable=True, checked=False)
+        self.corkboard_act.triggered.connect(self.toggle_corkboard_mode)
+        view_menu.addAction(self.corkboard_act)
+        self.continuous_act = QAction("Continuous View (Scrivenings)", self, checkable=True, checked=False)
+        self.continuous_act.triggered.connect(self.toggle_continuous_mode)
+        view_menu.addAction(self.continuous_act)
+        view_menu.addSeparator()
+        self.focus_act = QAction("Focus Mode (Hide Sidebars)", self, checkable=True, checked=False)
+        self.focus_act.setShortcut(QKeySequence(sc["focus_mode"]))
+        self.focus_act.triggered.connect(self.toggle_focus_mode)
+        view_menu.addAction(self.focus_act)
+        self.fullscreen_act = QAction("Fullscreen Window", self, checkable=True, checked=False)
+        self.fullscreen_act.setShortcut(QKeySequence(sc["fullscreen"]))
+        self.fullscreen_act.triggered.connect(self.toggle_fullscreen)
+        view_menu.addAction(self.fullscreen_act)
+        view_menu.addSeparator()
+
+        display_sub = view_menu.addMenu("Editor Display")
+        self.act_show_inline_images = QAction("Show Inline Images", self, checkable=True, checked=self.show_inline_images)
+        self.act_show_inline_images.triggered.connect(self.toggle_inline_images)
+        display_sub.addAction(self.act_show_inline_images)
+        self.typewriter_act = QAction("Typewriter Scrolling", self, checkable=True, checked=self.typewriter_mode)
+        self.typewriter_act.triggered.connect(self.toggle_typewriter_mode)
+        display_sub.addAction(self.typewriter_act)
+        self.dim_para_act = QAction("Dim Inactive Paragraphs", self, checkable=True, checked=self.dim_paragraphs)
+        self.dim_para_act.triggered.connect(self.toggle_dim_paragraphs)
+        display_sub.addAction(self.dim_para_act)
+        display_sub.addSeparator()
+        display_sub.addAction("Zoom In", lambda: self.zoom_editor(1), QKeySequence("Ctrl+="))
+        display_sub.addAction("Zoom Out", lambda: self.zoom_editor(-1), QKeySequence("Ctrl+-"))
+        display_sub.addAction("Reset Zoom", self.reset_editor_zoom, QKeySequence("Ctrl+0"))
+        display_sub.addSeparator()
+        width_sub = display_sub.addMenu("Reading Width")
+        for w_lbl, w_px in (("Narrow (640px)", 640), ("Standard (760px)", 760), ("Wide (920px)", 920), ("Full (1120px)", 1120)):
+            width_sub.addAction(w_lbl, lambda checked=False, px=w_px: self.set_editor_max_width(px))
+
         layout_menu = view_menu.addMenu("Panels && Layout")
         self.toggle_left_act = QAction("Toggle Left Sidebar (Chapters)", self, checkable=True, checked=self._show_left_pane)
         self.toggle_left_act.setShortcut(QKeySequence(sc["toggle_left"]))
@@ -456,30 +572,33 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin):
         self.toggle_notes_act.setShortcut(QKeySequence(sc["toggle_notes"]))
         self.toggle_notes_act.triggered.connect(self.toggle_notes_pane)
         layout_menu.addAction(self.toggle_notes_act)
-        layout_menu.addAction("Restore All Notes Tabs", self._restore_all_tabs)
-        self.min_fmt_bar_act = QAction("Minimize Format Bar (Hover to Reveal)", self, checkable=True, checked=self.format_bar_minimized)
-        self.min_fmt_bar_act.triggered.connect(lambda checked=False: self.set_format_bar_minimized(checked))
-        layout_menu.addAction(self.min_fmt_bar_act)
         self.split_view_act = QAction("Side-by-Side Reference View", self, checkable=True, checked=False)
         self.split_view_act.setShortcut(QKeySequence(sc["split_view"]))
         self.split_view_act.triggered.connect(self.toggle_split_view)
         layout_menu.addAction(self.split_view_act)
+        self.min_fmt_bar_act = QAction("Minimize Format Bar (Hover to Reveal)", self, checkable=True, checked=self.format_bar_minimized)
+        self.min_fmt_bar_act.triggered.connect(lambda checked=False: self.set_format_bar_minimized(checked))
+        layout_menu.addAction(self.min_fmt_bar_act)
+        if not IS_PUBLIC:
+            self.act_spotify_bar = QAction("Spotify Mini-Player (Bottom Bar)", self, checkable=True, checked=self.show_spotify_bar)
+            self.act_spotify_bar.triggered.connect(self.toggle_spotify_bar)
+            layout_menu.addAction(self.act_spotify_bar)
         layout_menu.addSeparator()
-        layout_menu.addAction("Swap Left && Right Panels", self.swap_side_panels)
-        ch_pos_menu = layout_menu.addMenu("Chapters Sidebar")
+        pos_menu = layout_menu.addMenu("Panel Positions")
+        ch_pos_menu = pos_menu.addMenu("Chapters Sidebar")
         self._layout_acts = {}
         for pos, lbl in (("left", "Left"), ("right", "Right"), ("companion", "Companion Window (2nd Screen)")):
             a = QAction(lbl, self, checkable=True, checked=(self.panel_layout["chapters"] == pos))
             a.triggered.connect(lambda checked=False, p=pos: self.set_panel_location("chapters", p))
             ch_pos_menu.addAction(a)
             self._layout_acts[("chapters", pos)] = a
-        nt_pos_menu = layout_menu.addMenu("Notes && Worldbuilding")
+        nt_pos_menu = pos_menu.addMenu("Notes && Worldbuilding")
         for pos, lbl in (("left", "Left"), ("right", "Right"), ("bottom", "Bottom"), ("companion", "Companion Window (2nd Screen)")):
             a = QAction(lbl, self, checkable=True, checked=(self.panel_layout["notes"] == pos))
             a.triggered.connect(lambda checked=False, p=pos: self.set_panel_location("notes", p))
             nt_pos_menu.addAction(a)
             self._layout_acts[("notes", pos)] = a
-        self.tl_pos_menu = layout_menu.addMenu("Story Timeline")
+        self.tl_pos_menu = pos_menu.addMenu("Story Timeline")
         for pos, lbl in (("bottom", "Dock at Bottom"), ("popout", "Pop-out Window"), ("companion", "Companion Window (2nd Screen)")):
             a = QAction(lbl, self, checkable=True, checked=(self.panel_layout["timeline"] == pos))
             a.triggered.connect(lambda checked=False, p=pos: self.set_panel_location("timeline", p))
@@ -488,58 +607,30 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin):
         if _HAS_SARDINIA_MAP:
             self.act_map_companion = QAction("Sardinia Map in Companion Window (2nd Screen)", self, checkable=True, checked=self._map_in_companion)
             self.act_map_companion.triggered.connect(self.toggle_sardinia_map_companion)
-            layout_menu.addAction(self.act_map_companion)
-        if not IS_PUBLIC:
-            self.act_spotify_bar = QAction("Spotify Mini-Player (Bottom Bar)", self, checkable=True, checked=self.show_spotify_bar)
-            self.act_spotify_bar.triggered.connect(self.toggle_spotify_bar)
-            layout_menu.addAction(self.act_spotify_bar)
+            pos_menu.addAction(self.act_map_companion)
+        layout_menu.addAction("Swap Left && Right Panels", self.swap_side_panels)
+        comp_menu = layout_menu.addMenu("Companion Window (2nd Screen)")
+        comp_menu.addAction("Send All Panels to Companion Window", self.send_all_panels_to_companion)
+        comp_menu.addAction("Dock All Companion Panels Back", self.dock_all_companion_panels)
         layout_menu.addSeparator()
-        layout_menu.addAction("Send All Panels to Companion Window (2nd Screen)", self.send_all_panels_to_companion)
-        layout_menu.addAction("Dock All Companion Panels Back", self.dock_all_companion_panels)
-        layout_menu.addSeparator()
+        layout_menu.addAction("Restore All Notes Tabs", self._restore_all_tabs)
         layout_menu.addAction("Reset Default Layout", self.reset_panel_layout)
 
-        zoom_sub = view_menu.addMenu("Zoom")
-        zoom_sub.addAction("Zoom In", lambda: self.zoom_editor(1), QKeySequence("Ctrl+="))
-        zoom_sub.addAction("Zoom Out", lambda: self.zoom_editor(-1), QKeySequence("Ctrl+-"))
-        zoom_sub.addAction("Reset Zoom", self.reset_editor_zoom, QKeySequence("Ctrl+0"))
-        view_menu.addSeparator()
-
-        self.focus_act = QAction("Focus Mode (Hide Sidebars)", self, checkable=True, checked=False)
-        self.focus_act.setShortcut(QKeySequence(sc["focus_mode"]))
-        self.focus_act.triggered.connect(self.toggle_focus_mode)
-        view_menu.addAction(self.focus_act)
-        self.read_mode_act = QAction("Reading / Preview Mode", self, checkable=True, checked=False)
-        self.read_mode_act.setShortcut(QKeySequence("Ctrl+Shift+V"))
-        self.read_mode_act.triggered.connect(self.toggle_read_mode)
-        view_menu.addAction(self.read_mode_act)
-        self.corkboard_act = QAction("Corkboard / Synopsis Cards", self, checkable=True, checked=False)
-        self.corkboard_act.triggered.connect(self.toggle_corkboard_mode)
-        view_menu.addAction(self.corkboard_act)
-        self.fullscreen_act = QAction("Fullscreen Window", self, checkable=True, checked=False)
-        self.fullscreen_act.setShortcut(QKeySequence(sc["fullscreen"]))
-        self.fullscreen_act.triggered.connect(self.toggle_fullscreen)
-        view_menu.addAction(self.fullscreen_act)
-        self.typewriter_act = QAction("Typewriter Scrolling", self, checkable=True, checked=self.typewriter_mode)
-        self.typewriter_act.triggered.connect(self.toggle_typewriter_mode)
-        view_menu.addAction(self.typewriter_act)
-        self.dim_para_act = QAction("Dim Inactive Paragraphs", self, checkable=True, checked=self.dim_paragraphs)
-        self.dim_para_act.triggered.connect(self.toggle_dim_paragraphs)
-        view_menu.addAction(self.dim_para_act)
-        self.act_refresh = view_menu.addAction("Full App Refresh", self.refresh_app, QKeySequence(sc["refresh_app"]))
-        self.act_refresh.setShortcutContext(Qt.ApplicationShortcut)
-        view_menu.addSeparator()
-
         theme_menu = view_menu.addMenu("Theme")
+        self._theme_actions = {}
         for t_name in THEMES.keys():
-            act = QAction(t_name, self)
+            act = QAction(t_name, self, checkable=True, checked=(t_name == self.current_theme))
             act.triggered.connect(lambda checked=False, n=t_name: self.apply_theme(n))
             theme_menu.addAction(act)
-        view_menu.addAction(self.act_prefs)
+            self._theme_actions[t_name] = act
+        view_menu.addSeparator()
+        self.act_refresh = view_menu.addAction("Full App Refresh", self.refresh_app, QKeySequence(sc["refresh_app"]))
+        self.act_refresh.setShortcutContext(Qt.ApplicationShortcut)
 
         # 5. Help
         help_menu = menubar.addMenu("&Help")
         self.act_help = help_menu.addAction("User Guide && Keyboard Shortcuts...", self.show_help_window, QKeySequence(sc["help"]))
+        self.act_whats_changed = help_menu.addAction("What's Changed...", self.show_whats_changed_dialog)
         self.act_report_bug = help_menu.addAction("Report a Bug / Log Issue...", self.open_bug_report_dialog)
         help_menu.addSeparator()
         self.act_check_updates = help_menu.addAction("Check for Updates...", self.check_for_updates_manual)
@@ -613,6 +704,7 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin):
         self.tree_filter_edit.setPlaceholderText("Filter chapters...")
         self.tree_filter_edit.setClearButtonEnabled(True)
         self.tree_filter_edit.textChanged.connect(self._filter_tree)
+        self.tree_filter_edit.returnPressed.connect(self._open_first_visible_tree_item)
         left_layout.addWidget(self.tree_filter_edit)
 
         self.tree = ProjectTreeWidget(self)
@@ -713,15 +805,10 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin):
         self.sprint_bar.setVisible(False)
         center_layout.addWidget(self.sprint_bar)
 
-        self.format_bar = QScrollArea()
-        self.format_bar.setFrameShape(QFrame.NoFrame)
-        self.format_bar.setWidgetResizable(True)
-        self.format_bar.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.format_bar.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.format_bar.setFixedHeight(34)
-        self.format_bar.setMinimumWidth(0)
-        self.format_bar.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.format_bar = _HorizontalScrollArea(base_height=34, bar_extra=6)
+        self.format_bar.setObjectName("FormatBarScroll")
         fmt_inner = QWidget()
+        fmt_inner.setObjectName("FormatBarInner")
         fmt_lay = QHBoxLayout(fmt_inner)
         fmt_lay.setContentsMargins(6, 3, 6, 3)
         fmt_lay.setSpacing(4)
@@ -807,6 +894,12 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin):
         self.corkboard_btn.setFocusPolicy(Qt.NoFocus)
         self.corkboard_btn.toggled.connect(self.toggle_corkboard_mode)
         fmt_lay.addWidget(self.corkboard_btn)
+        self.continuous_btn = QPushButton("Continuous")
+        self.continuous_btn.setCheckable(True)
+        self.continuous_btn.setToolTip("Toggle editable Continuous Multi-File View (Scrivenings)")
+        self.continuous_btn.setFocusPolicy(Qt.NoFocus)
+        self.continuous_btn.toggled.connect(self.toggle_continuous_mode)
+        fmt_lay.addWidget(self.continuous_btn)
         self.split_btn = QPushButton("Split")
         self.split_btn.setCheckable(True)
         self.split_btn.setToolTip("Toggle side-by-side reference view (Ctrl+\\)")
@@ -861,6 +954,9 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin):
         self._sync_format_bar_minimized_ui()
 
         # Inline in-document Find & Replace bar (Ctrl+F)
+        self._doc_find_matches = []
+        self._doc_find_idx = -1
+        self._find_extra_selections = []
         self.find_bar = QWidget()
         self.find_bar.setVisible(False)
         fb_lay = QHBoxLayout(self.find_bar)
@@ -869,22 +965,25 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin):
         fb_lay.addWidget(QLabel("Find:"))
         self.doc_find_edit = QLineEdit()
         self.doc_find_edit.setPlaceholderText("Find in current document...")
-        self.doc_find_edit.textChanged.connect(self._update_doc_find_count)
-        self.doc_find_edit.returnPressed.connect(lambda: self.find_in_doc(forward=True))
+        self.doc_find_edit.textChanged.connect(self._on_doc_find_text_changed)
         self.doc_find_edit.installEventFilter(self)
         fb_lay.addWidget(self.doc_find_edit, 2)
         self.doc_find_cnt = QLabel("0/0")
         fb_lay.addWidget(self.doc_find_cnt)
-        prev_f_btn = QPushButton("↑")
-        prev_f_btn.setFixedWidth(28)
-        prev_f_btn.setStyleSheet("padding: 0px;")
-        prev_f_btn.clicked.connect(lambda: self.find_in_doc(forward=False))
-        next_f_btn = QPushButton("↓")
-        next_f_btn.setFixedWidth(28)
-        next_f_btn.setStyleSheet("padding: 0px;")
-        next_f_btn.clicked.connect(lambda: self.find_in_doc(forward=True))
-        fb_lay.addWidget(prev_f_btn)
-        fb_lay.addWidget(next_f_btn)
+        self.prev_find_btn = QPushButton("↑")
+        self.prev_find_btn.setFixedWidth(28)
+        self.prev_find_btn.setFocusPolicy(Qt.NoFocus)
+        self.prev_find_btn.setToolTip("Previous match (Shift+Enter / Up / Shift+F3)")
+        self.prev_find_btn.setStyleSheet("padding: 0px;")
+        self.prev_find_btn.clicked.connect(lambda: self.find_in_doc(forward=False))
+        self.next_find_btn = QPushButton("↓")
+        self.next_find_btn.setFixedWidth(28)
+        self.next_find_btn.setFocusPolicy(Qt.NoFocus)
+        self.next_find_btn.setToolTip("Next match (Enter / Down / F3)")
+        self.next_find_btn.setStyleSheet("padding: 0px;")
+        self.next_find_btn.clicked.connect(lambda: self.find_in_doc(forward=True))
+        fb_lay.addWidget(self.prev_find_btn)
+        fb_lay.addWidget(self.next_find_btn)
         fb_lay.addWidget(QLabel("Replace:"))
         self.doc_repl_edit = QLineEdit()
         self.doc_repl_edit.setPlaceholderText("Replace with...")
@@ -909,7 +1008,13 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin):
         ed_wrap_lay = QHBoxLayout(self.editor_wrap)
         ed_wrap_lay.setContentsMargins(0, 0, 0, 0)
         ed_wrap_lay.addStretch(1)
-        self.editor = QTextEdit()
+        self.editor = MarkdownImageTextEdit()
+        self.editor.set_inline_images_enabled(self.show_inline_images)
+        self.editor.set_image_paste_handlers(
+            paste_image_cb=self._insert_image_from_qimage,
+            paste_file_cb=self._insert_image_from_path,
+        )
+        self.editor.inline_margins_needed.connect(self._on_inline_image_margins_needed)
         self.editor.setFont(QFont(self.editor_font_family, self.editor_font_size))
         self.editor.setMaximumWidth(self.editor_max_width)
         self.editor.setMinimumWidth(min(220, self.editor_max_width))
@@ -955,7 +1060,14 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin):
         self.wiki_home_btn.clicked.connect(self._wiki_go_home)
         self.wiki_breadcrumb_lbl = QLabel("")
         self.wiki_breadcrumb_lbl.setMinimumWidth(0)
+        self.wiki_breadcrumb_lbl.setTextFormat(Qt.RichText)
+        self.wiki_breadcrumb_lbl.setOpenExternalLinks(False)
+        self.wiki_breadcrumb_lbl.linkActivated.connect(self._on_wiki_breadcrumb_clicked)
         self.wiki_breadcrumb_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.wiki_outline_btn = QPushButton("Outline ▾")
+        self.wiki_outline_btn.setFocusPolicy(Qt.NoFocus)
+        self.wiki_outline_btn.setToolTip("Jump to headings inside this wiki page")
+        self.wiki_outline_btn.clicked.connect(self._show_wiki_outline_menu)
         self.wiki_search_btn = QPushButton("Search Vault")
         self.wiki_search_btn.clicked.connect(self.open_project_search)
         self.wiki_edit_btn = QPushButton("Edit Page")
@@ -968,6 +1080,7 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin):
         wnb_lay.addWidget(self.wiki_fwd_btn)
         wnb_lay.addWidget(self.wiki_home_btn)
         wnb_lay.addWidget(self.wiki_breadcrumb_lbl, 1)
+        wnb_lay.addWidget(self.wiki_outline_btn)
         wnb_lay.addWidget(self.wiki_search_btn)
         wnb_lay.addWidget(self.wiki_edit_btn)
         pp_lay.addWidget(self.wiki_nav_bar)
@@ -977,6 +1090,9 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin):
         self.preview_browser.setMinimumWidth(min(220, self.editor_max_width))
         self.preview_browser.setMaximumWidth(self.editor_max_width)
         self.preview_browser.anchorClicked.connect(self._on_preview_anchor_clicked)
+        self.preview_browser.highlighted.connect(self._on_preview_link_hovered)
+        self.preview_browser.installEventFilter(self)
+        self.preview_browser.viewport().installEventFilter(self)
         pp_lay.addWidget(self.preview_browser, 1)
         self.editor_stack = QStackedWidget()
         self.editor_stack.setMinimumWidth(min(220, self.editor_max_width))
@@ -1044,11 +1160,42 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin):
             self,
             on_open_file=self._open_from_corkboard,
             on_close=lambda: self.toggle_corkboard_mode(False),
+            on_order_changed=self.reload_tree,
+            on_create_first=self.create_new_chapter,
         )
+        self.continuous_widget = ContinuousViewWidget(
+            self,
+            on_open_solo=self._open_solo_from_continuous,
+            on_close=lambda: self.toggle_continuous_mode(False),
+            on_section_focused=self._on_continuous_section_focused,
+            on_section_saved=self._on_continuous_section_saved,
+            on_create_first=self.create_new_chapter,
+        )
+        # Non-intrusive external file-change conflict banner
+        self.ext_change_bar = QFrame()
+        self.ext_change_bar.setVisible(False)
+        ecb_lay = QHBoxLayout(self.ext_change_bar)
+        ecb_lay.setContentsMargins(8, 4, 8, 4)
+        ecb_lay.setSpacing(6)
+        ecb_lbl = QLabel("<b>Changed on disk</b> — This file was modified outside Quire.")
+        ecb_lay.addWidget(ecb_lbl, 1)
+        ecb_reload = QPushButton("Reload from Disk")
+        ecb_reload.clicked.connect(self._reload_external_file_change)
+        ecb_keep = QPushButton("Keep My Edits")
+        ecb_keep.clicked.connect(self._keep_local_over_external_change)
+        ecb_close = QPushButton("×")
+        ecb_close.setFixedWidth(24)
+        ecb_close.setStyleSheet("padding: 0px;")
+        ecb_close.clicked.connect(lambda: self.ext_change_bar.setVisible(False))
+        ecb_lay.addWidget(ecb_reload)
+        ecb_lay.addWidget(ecb_keep)
+        ecb_lay.addWidget(ecb_close)
+        center_layout.addWidget(self.ext_change_bar)
         self.center_stack = QStackedWidget()
         self.center_stack.setMinimumWidth(0)
         self.center_stack.addWidget(self.editor_splitter)
         self.center_stack.addWidget(self.corkboard_widget)
+        self.center_stack.addWidget(self.continuous_widget)
         center_layout.addWidget(self.center_stack, 1)
 
         # First-run / empty-project Welcome panel
@@ -1462,6 +1609,10 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin):
         if theme_name not in THEMES:
             return
         self.current_theme = theme_name
+        for tn, tact in getattr(self, "_theme_actions", {}).items():
+            tact.blockSignals(True)
+            tact.setChecked(tn == theme_name)
+            tact.blockSignals(False)
         t = THEMES[theme_name]
         self.setStyleSheet(build_stylesheet(t))
         self.left_hdr.setStyleSheet(f"font-weight: bold; color: {t['muted']}; padding: 4px;")
@@ -1473,7 +1624,16 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin):
             self.welcome_hints.setStyleSheet(f"color: {t['muted']}; font-size: 11px; padding: 6px;")
         self.chapter_banner.setStyleSheet(f"font-size: 13px; font-weight: bold; color: {t['text']}; padding: 6px; background: {t['bg_panel']}; border: 1px solid {t['border']}; border-radius: 4px;")
         self.sprint_bar.setStyleSheet(f"QProgressBar {{ background-color: {t['bg_bar']}; border: 1px solid {t['border']}; border-radius: 5px; text-align: center; color: {t['text']}; font-size: 11px; font-weight: bold; }} QProgressBar::chunk {{ background-color: {t['accent']}; border-radius: 4px; }}")
-        self.format_bar.setStyleSheet(f"background-color: {t['bg_panel']}; border: 1px solid {t['border']}; border-radius: 4px;")
+        self.format_bar.setStyleSheet(
+            f"QScrollArea#FormatBarScroll {{ background-color: {t['bg_panel']}; border: 1px solid {t['border']}; border-radius: 4px; }} "
+            f"QScrollArea#FormatBarScroll > QWidget > QWidget {{ background: transparent; border: none; }} "
+            f"QWidget#FormatBarInner {{ background: transparent; border: none; }} "
+            f"QScrollArea#FormatBarScroll QScrollBar:horizontal {{ background: transparent; height: 5px; margin: 0px 4px 1px 4px; border: none; }} "
+            f"QScrollArea#FormatBarScroll QScrollBar::handle:horizontal {{ background: {t['border']}; min-width: 28px; border-radius: 2px; }} "
+            f"QScrollArea#FormatBarScroll QScrollBar::handle:horizontal:hover {{ background: {t['accent']}; }} "
+            f"QScrollArea#FormatBarScroll QScrollBar::add-line:horizontal, QScrollArea#FormatBarScroll QScrollBar::sub-line:horizontal {{ width: 0px; background: none; border: none; }} "
+            f"QScrollArea#FormatBarScroll QScrollBar::add-page:horizontal, QScrollArea#FormatBarScroll QScrollBar::sub-page:horizontal {{ background: transparent; }}"
+        )
         if hasattr(self, "format_bar_strip"):
             self.format_bar_strip.setStyleSheet(
                 f"QPushButton {{ background-color: {t['bg_bar']}; color: {t['muted']}; "
@@ -1507,6 +1667,10 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin):
             self._sardinia_map_dlg.setStyleSheet(build_stylesheet(t))
         if self.spotify_bar is not None:
             self.spotify_bar.apply_theme(t)
+        if getattr(self, "_continuous_mode", False) and hasattr(self, "continuous_widget"):
+            self.continuous_widget.apply_theme(t)
+        if hasattr(self, "editor") and hasattr(self.editor, "set_inline_image_theme"):
+            self.editor.set_inline_image_theme(t["border"], t["bg_panel"], t["muted"])
         edge_qss = (
             f"QPushButton {{ background: {t['bg_panel']}; color: {t['text']}; border: 1px solid {t['border']}; "
             f"border-radius: 4px; font-size: 20px; font-weight: bold; padding: 0px; }}"
@@ -1686,7 +1850,7 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin):
             self.chapter_banner.setVisible(has_proj)
             if hasattr(self, "stage_pill_btn"):
                 self.stage_pill_btn.setVisible(has_proj and bool(self.current_rel_path))
-                self.outline_btn.setVisible(has_proj)
+                self.outline_btn.setVisible(has_proj and not (getattr(self, "_read_mode", False) and self.app_mode == "wiki"))
             self.format_bar.setVisible(has_proj and (not self.format_bar_minimized or self._fmt_hover_revealed))
             if hasattr(self, "format_bar_host"):
                 self.format_bar_host.setVisible(has_proj)
@@ -1800,7 +1964,22 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin):
         self.act_new_group.setText(cfg["new_group"])
         self.act_import_odt.setText(cfg["import_odt"])
         self.act_export.setText(cfg["export"])
-        self.left_hdr.setText(cfg["sidebar_header"])
+        self.left_hdr.setText("EXPLORE" if getattr(self, "_read_mode", False) else cfg["sidebar_header"])
+        if hasattr(self, "tree_filter_edit"):
+            _filter_noun = {
+                "book": "chapters",
+                "uni": "assignments",
+                "wiki": "pages",
+                "journal": "entries",
+                "campaign": "campaign notes",
+                "screenplay": "scenes",
+                "short_story": "stories",
+                "research": "sections",
+                "poetry": "poems",
+                "blog": "posts",
+                "narrative": "scenes",
+            }.get(self.app_mode, "items")
+            self.tree_filter_edit.setPlaceholderText(f"Filter {_filter_noun}...")
         self.tree.setHeaderLabels(list(cfg["tree_headers"]))
         self.new_ch_btn.setText(cfg["new_btn"])
         self.notes_hdr.setText(cfg["notes_header"])
@@ -1860,384 +2039,6 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin):
             self._sync_all_block_alignments()
         self._update_window_title()
 
-    def _init_workspace_tabs(self, cfg, initial_folder=None):
-        raw_tabs = cfg.get("workspace_tabs") if (not initial_folder and isinstance(cfg.get("workspace_tabs"), list)) else []
-        loaded = []
-        for entry in raw_tabs:
-            if not isinstance(entry, dict):
-                continue
-            m = str(entry.get("mode", "book"))
-            if m not in MODES:
-                m = "book"
-            fp = str(entry.get("folder", "") or "")
-            if fp and not os.path.isdir(fp):
-                fp = ""
-            else:
-                fp = os.path.abspath(fp) if fp else ""
-            rel = str(entry.get("rel_path", "") or "")
-            if rel and (not fp or not os.path.isfile(os.path.join(fp, rel))):
-                rel = ""
-            loaded.append({
-                "mode": m,
-                "folder": fp,
-                "rel_path": rel,
-                "cursor_line": int(entry.get("cursor_line", 0) or 0),
-                "scroll_pos": int(entry.get("scroll_pos", 0) or 0),
-            })
-
-        self.workspace_tabs.blockSignals(True)
-        while self.workspace_tabs.count() > 0:
-            self.workspace_tabs.removeTab(0)
-
-        if loaded:
-            self.workspace_sessions = loaded
-            for _s in self.workspace_sessions:
-                self.workspace_tabs.addTab("")
-            act_idx = int(cfg.get("active_workspace_tab", 0) or 0)
-            act_idx = max(0, min(len(self.workspace_sessions) - 1, act_idx))
-            self._active_tab_idx = act_idx
-            self.workspace_tabs.setCurrentIndex(act_idx)
-            self._refresh_workspace_tab_ui()
-            self.workspace_tabs.blockSignals(False)
-            self._activate_workspace_tab(act_idx, save_outgoing=False)
-        else:
-            cur_folder = self.tracker.root_folder if self.tracker else ""
-            cur_rel = self.current_rel_path or ""
-            self.workspace_sessions = [{
-                "mode": self.app_mode,
-                "folder": cur_folder,
-                "rel_path": cur_rel,
-                "cursor_line": 0,
-                "scroll_pos": 0,
-            }]
-            self.workspace_tabs.addTab("")
-            self._active_tab_idx = 0
-            self.workspace_tabs.setCurrentIndex(0)
-            self._refresh_workspace_tab_ui()
-            self.workspace_tabs.blockSignals(False)
-            self._persist_workspace_tabs()
-
-    def _short_mode_label(self, mode_id):
-        return get_mode_cfg(mode_id)["kind_label"].split("/")[0].strip()
-
-    def _tab_display_info(self, sess, is_active=False):
-        mode = sess.get("mode", "book")
-        if mode not in MODES:
-            mode = "book"
-        folder = sess.get("folder", "")
-        short_mode = self._short_mode_label(mode)
-        if folder:
-            base = os.path.basename(os.path.abspath(folder)) or folder
-            dups = [
-                s for s in self.workspace_sessions
-                if s.get("folder") and os.path.basename(os.path.abspath(s["folder"])) == base
-                and s.get("mode") != mode
-            ]
-            label = f"{base} · {short_mode}" if dups else base
-        else:
-            label = f"New Tab ({short_mode})"
-        if is_active and self.is_dirty:
-            label = f"● {label}"
-        ic_p = _asset_path(f"mode_{mode}.svg")
-        icon = QIcon(ic_p) if os.path.exists(ic_p) else QIcon()
-        tip_lines = [f"{MODES[mode]['menu_label']}"]
-        tip_lines.append(folder if folder else "No folder open")
-        if sess.get("rel_path"):
-            tip_lines.append(f"Active: {sess['rel_path']}")
-        return label, icon, "\n".join(tip_lines)
-
-    def _refresh_workspace_tab_ui(self, idx=None):
-        if not hasattr(self, "workspace_tabs"):
-            return
-        targets = range(len(self.workspace_sessions)) if idx is None else ([idx] if 0 <= idx < len(self.workspace_sessions) else [])
-        for i in targets:
-            if i >= self.workspace_tabs.count():
-                continue
-            label, icon, tip = self._tab_display_info(self.workspace_sessions[i], is_active=(i == self._active_tab_idx))
-            self.workspace_tabs.setTabText(i, label)
-            self.workspace_tabs.setTabIcon(i, icon)
-            self.workspace_tabs.setTabToolTip(i, tip)
-
-    def select_workspace_tab(self, index):
-        if 0 <= index < len(self.workspace_sessions) and index != self._active_tab_idx:
-            self._activate_workspace_tab(index)
-
-    def _capture_active_tab_state(self):
-        if not (0 <= self._active_tab_idx < len(self.workspace_sessions)):
-            return
-        sess = self.workspace_sessions[self._active_tab_idx]
-        sess["mode"] = self.app_mode
-        sess["folder"] = self.tracker.root_folder if self.tracker else ""
-        sess["rel_path"] = self.current_rel_path or ""
-        if self.current_rel_path and hasattr(self, "editor"):
-            sess["cursor_line"] = self.editor.textCursor().blockNumber() + 1
-            sess["scroll_pos"] = self.editor.verticalScrollBar().value()
-        else:
-            sess["cursor_line"] = 0
-            sess["scroll_pos"] = 0
-
-    def _persist_workspace_tabs(self):
-        save_cfg({
-            "workspace_tabs": self.workspace_sessions,
-            "active_workspace_tab": self._active_tab_idx,
-        })
-
-    def add_workspace_tab(self, mode=None, folder="", rel_path="", activate=True):
-        m = mode if (mode and mode in MODES) else self.app_mode
-        abs_fp = os.path.abspath(folder) if (folder and os.path.isdir(folder)) else ""
-        if abs_fp:
-            for idx, existing in enumerate(self.workspace_sessions):
-                ex_fp = os.path.abspath(existing["folder"]) if existing.get("folder") else ""
-                if existing.get("mode") == m and ex_fp == abs_fp:
-                    if activate:
-                        self.workspace_tabs.setCurrentIndex(idx)
-                        if idx != self._active_tab_idx:
-                            self._activate_workspace_tab(idx)
-                    return idx
-        self._capture_active_tab_state()
-        sess = {
-            "mode": m,
-            "folder": abs_fp,
-            "rel_path": rel_path or "",
-            "cursor_line": 0,
-            "scroll_pos": 0,
-        }
-        self.workspace_sessions.append(sess)
-        new_idx = len(self.workspace_sessions) - 1
-        self.workspace_tabs.blockSignals(True)
-        self.workspace_tabs.addTab("")
-        self.workspace_tabs.blockSignals(False)
-        self._refresh_workspace_tab_ui()
-        if activate:
-            self._activate_workspace_tab(new_idx)
-        else:
-            self._persist_workspace_tabs()
-        return new_idx
-
-    def close_workspace_tab(self, index):
-        if not (0 <= index < len(self.workspace_sessions)):
-            return
-        if index == self._active_tab_idx:
-            self.save_current_chapter()
-            self.save_notes()
-            if self.tracker:
-                self.tracker.flush_time()
-        if len(self.workspace_sessions) == 1:
-            self.workspace_sessions[0]["folder"] = ""
-            self.workspace_sessions[0]["rel_path"] = ""
-            self.workspace_sessions[0]["cursor_line"] = 0
-            self.workspace_sessions[0]["scroll_pos"] = 0
-            self._active_tab_idx = 0
-            self._activate_workspace_tab(0, save_outgoing=False)
-            return
-        was_active = (index == self._active_tab_idx)
-        self.workspace_sessions.pop(index)
-        self.workspace_tabs.blockSignals(True)
-        self.workspace_tabs.removeTab(index)
-        if was_active:
-            next_idx = min(index, len(self.workspace_sessions) - 1)
-            self._active_tab_idx = -1
-            self.workspace_tabs.setCurrentIndex(next_idx)
-            self.workspace_tabs.blockSignals(False)
-            self._refresh_workspace_tab_ui()
-            self._activate_workspace_tab(next_idx, save_outgoing=False)
-        else:
-            if index < self._active_tab_idx:
-                self._active_tab_idx -= 1
-            self.workspace_tabs.blockSignals(False)
-            self._refresh_workspace_tab_ui()
-            self._persist_workspace_tabs()
-
-    def _close_other_workspace_tabs(self, keep_idx):
-        if not (0 <= keep_idx < len(self.workspace_sessions)):
-            return
-        keep = self.workspace_sessions[keep_idx]
-        if keep_idx != self._active_tab_idx:
-            self._activate_workspace_tab(keep_idx)
-        self.workspace_sessions = [keep]
-        self._active_tab_idx = 0
-        self.workspace_tabs.blockSignals(True)
-        while self.workspace_tabs.count() > 0:
-            self.workspace_tabs.removeTab(0)
-        self.workspace_tabs.addTab("")
-        self.workspace_tabs.setCurrentIndex(0)
-        self.workspace_tabs.blockSignals(False)
-        self._refresh_workspace_tab_ui()
-        self._persist_workspace_tabs()
-
-    def _on_workspace_tab_moved(self, from_idx, to_idx):
-        if not (0 <= from_idx < len(self.workspace_sessions) and 0 <= to_idx < len(self.workspace_sessions)):
-            return
-        item = self.workspace_sessions.pop(from_idx)
-        self.workspace_sessions.insert(to_idx, item)
-        self._active_tab_idx = self.workspace_tabs.currentIndex()
-        self._refresh_workspace_tab_ui()
-        self._persist_workspace_tabs()
-
-    def _on_workspace_tab_changed(self, index):
-        if self._switching_tab or index < 0 or index >= len(self.workspace_sessions):
-            return
-        if index == self._active_tab_idx:
-            return
-        self._activate_workspace_tab(index)
-
-    def _activate_workspace_tab(self, index, save_outgoing=True):
-        if self._switching_tab or not (0 <= index < len(self.workspace_sessions)):
-            return
-        self._switching_tab = True
-        try:
-            if save_outgoing and 0 <= self._active_tab_idx < len(self.workspace_sessions):
-                self._capture_active_tab_state()
-                self.save_current_chapter()
-                self.save_notes()
-                if self.tracker:
-                    self.tracker.flush_time()
-            self._active_tab_idx = index
-            sess = self.workspace_sessions[index]
-            target_mode = sess.get("mode", "book")
-            if target_mode not in MODES:
-                target_mode = "book"
-                sess["mode"] = target_mode
-            self.app_mode = target_mode
-            if hasattr(self, "mode_actions"):
-                for m_id, act in self.mode_actions.items():
-                    act.setChecked(m_id == target_mode)
-            self._apply_mode_labels()
-            folder = sess.get("folder", "")
-            if folder and os.path.isdir(folder):
-                self.open_project(folder)
-                rel = sess.get("rel_path", "")
-                if rel and os.path.isfile(os.path.join(folder, rel)):
-                    self._open_chapter_rel(
-                        rel,
-                        restore_line=int(sess.get("cursor_line", 0) or 0),
-                        restore_scroll=int(sess.get("scroll_pos", 0) or 0),
-                    )
-            else:
-                sess["folder"] = ""
-                sess["rel_path"] = ""
-                cfg = get_mode_cfg(target_mode)
-                self.tracker = None
-                self.current_rel_path = None
-                self.current_full_path = None
-                self.tree.clear()
-                self.editor.clear()
-                self._loading = True
-                self.chapter_note_editor.setPlainText("")
-                self.chapter_note_editor.setEnabled(False)
-                self.chapter_note_lbl.setText(f"Select {cfg['item_singular']} to view its notes")
-                self._loading = False
-                kind = cfg["kind_label"]
-                self.chapter_banner.setText(f"Open your {kind} folder (Ctrl+O) to begin")
-                self.stats_label.setText(f"{kind} Mode — No folder loaded")
-                self._sync_welcome_state()
-                self._update_window_title()
-            self.workspace_tabs.blockSignals(True)
-            self.workspace_tabs.setCurrentIndex(index)
-            self.workspace_tabs.blockSignals(False)
-            self._refresh_workspace_tab_ui()
-            self._persist_workspace_tabs()
-        finally:
-            self._switching_tab = False
-
-    def cycle_workspace_tab(self, step):
-        n = len(self.workspace_sessions)
-        if n <= 1:
-            return
-        next_idx = (self._active_tab_idx + int(step)) % n
-        self._activate_workspace_tab(next_idx)
-
-    def _open_folder_in_new_tab(self):
-        folder = QFileDialog.getExistingDirectory(self, "Open Project Folder in New Tab")
-        if folder:
-            self.add_workspace_tab(mode=self.app_mode, folder=folder)
-
-    def _open_folder_in_tab(self, index):
-        folder = QFileDialog.getExistingDirectory(self, "Open Project Folder in Tab")
-        if folder and 0 <= index < len(self.workspace_sessions):
-            self.workspace_sessions[index]["folder"] = os.path.abspath(folder)
-            self.workspace_sessions[index]["rel_path"] = ""
-            self._activate_workspace_tab(index, save_outgoing=(index != self._active_tab_idx))
-
-    def _switch_tab_mode(self, index, new_mode):
-        if new_mode not in MODES or not (0 <= index < len(self.workspace_sessions)):
-            return
-        self.workspace_sessions[index]["mode"] = new_mode
-        if index == self._active_tab_idx:
-            self._activate_workspace_tab(index, save_outgoing=False)
-        else:
-            self._refresh_workspace_tab_ui()
-            self._persist_workspace_tabs()
-
-    def _show_new_tab_menu(self):
-        menu = QMenu(self)
-        menu.addAction("Open Folder in New Tab...", self._open_folder_in_new_tab)
-        menu.addAction("New Blank Tab (Welcome)", lambda: self.add_workspace_tab(mode=self.app_mode, folder=""))
-        menu.addSeparator()
-        mode_hdr = menu.addMenu("Open Mode in New Tab")
-        for m_id in MODE_ORDER:
-            if m_id not in self.enabled_modes and m_id != self.app_mode:
-                continue
-            ic_p = _asset_path(f"mode_{m_id}.svg")
-            act = mode_hdr.addAction(MODES[m_id]["menu_label"])
-            if os.path.exists(ic_p):
-                act.setIcon(QIcon(ic_p))
-            target_dir = self.mode_folders.get(m_id, "")
-            if not (target_dir and os.path.isdir(target_dir)):
-                target_dir = ""
-            act.triggered.connect(lambda checked=False, mid=m_id, td=target_dir: self.add_workspace_tab(mode=mid, folder=td))
-        if self.recent_projects:
-            menu.addSeparator()
-            rec_menu = menu.addMenu("Recent Projects in New Tab")
-            for entry in self.recent_projects[:8]:
-                p = entry.get("path", "")
-                em = entry.get("mode", "book")
-                if not p or not os.path.isdir(p):
-                    continue
-                if em not in MODES:
-                    em = "book"
-                name = os.path.basename(os.path.abspath(p)) or p
-                rec_menu.addAction(
-                    f"{name}  [{self._short_mode_label(em)}]",
-                    lambda checked=False, fp=p, mid=em: self.add_workspace_tab(mode=mid, folder=fp),
-                )
-        menu.exec(self.new_tab_btn.mapToGlobal(self.new_tab_btn.rect().bottomLeft()))
-
-    def _on_workspace_tab_context_menu(self, pos):
-        idx = self.workspace_tabs.tabAt(pos)
-        if idx < 0 or idx >= len(self.workspace_sessions):
-            return
-        menu = QMenu(self)
-        mode_sub = menu.addMenu("Switch Mode for This Tab")
-        cur_m = self.workspace_sessions[idx].get("mode", "book")
-        for m_id in MODE_ORDER:
-            if m_id not in self.enabled_modes and m_id != cur_m:
-                continue
-            a = QAction(MODES[m_id]["menu_label"], menu, checkable=True, checked=(m_id == cur_m))
-            a.triggered.connect(lambda checked=False, i=idx, mid=m_id: self._switch_tab_mode(i, mid))
-            mode_sub.addAction(a)
-        menu.addAction("Open Folder in This Tab...", lambda i=idx: self._open_folder_in_tab(i))
-        menu.addAction(
-            "Duplicate Tab",
-            lambda i=idx: self._duplicate_workspace_tab(i),
-        )
-        menu.addSeparator()
-        menu.addAction("Close Tab", lambda i=idx: self.close_workspace_tab(i))
-        if len(self.workspace_sessions) > 1:
-            menu.addAction("Close Other Tabs", lambda i=idx: self._close_other_workspace_tabs(i))
-        menu.exec(self.workspace_tabs.mapToGlobal(pos))
-
-    def _duplicate_workspace_tab(self, index):
-        if not (0 <= index < len(self.workspace_sessions)):
-            return
-        src = self.workspace_sessions[index]
-        sess = dict(src)
-        self.workspace_sessions.insert(index + 1, sess)
-        self.workspace_tabs.blockSignals(True)
-        self.workspace_tabs.insertTab(index + 1, "")
-        self.workspace_tabs.blockSignals(False)
-        self._refresh_workspace_tab_ui()
-        self._activate_workspace_tab(index + 1)
 
     def switch_mode(self, new_mode):
         if new_mode not in MODES:
@@ -2272,6 +2073,22 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin):
             self._capture_active_tab_state()
             self._refresh_workspace_tab_ui()
             self._persist_workspace_tabs()
+        self._maybe_show_mode_tip(new_mode)
+
+    def _maybe_show_mode_tip(self, mode_id):
+        if mode_id in self.seen_mode_tips:
+            return
+        tips = {
+            "wiki": "Tip: Press Ctrl+Shift+V to browse Wiki Mode, or click [[Links]] to jump & create pages.",
+            "uni": "Tip: Use Ctrl+E for academic formatting and Ctrl+G to set assignment caps & due dates.",
+            "campaign": "Tip: Press Ctrl+Shift+G for the GM Toolkit (dice, combat, clocks & random tables).",
+            "journal": "Tip: Press Ctrl+G to set a streak threshold and track daily writing streaks.",
+        }
+        msg = tips.get(mode_id)
+        self.seen_mode_tips.add(mode_id)
+        save_cfg({"seen_mode_tips": sorted(self.seen_mode_tips)})
+        if msg:
+            self.show_toast(msg, duration_ms=5200)
 
     def choose_project_folder(self):
         folder = QFileDialog.getExistingDirectory(self, "Select Project Folder")
@@ -2468,11 +2285,30 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin):
         self._apply_paragraph_dimming()
         self.show_toast("Focus Paragraph Dimming ON" if self.dim_paragraphs else "Focus Paragraph Dimming OFF")
 
+    def toggle_inline_images(self, checked):
+        self.show_inline_images = bool(checked)
+        if hasattr(self, "act_show_inline_images"):
+            self.act_show_inline_images.blockSignals(True)
+            self.act_show_inline_images.setChecked(self.show_inline_images)
+            self.act_show_inline_images.blockSignals(False)
+        save_cfg({"show_inline_images": self.show_inline_images})
+        if hasattr(self, "editor") and hasattr(self.editor, "set_inline_images_enabled"):
+            self.editor.set_inline_images_enabled(self.show_inline_images)
+        self._sync_all_block_alignments()
+        if hasattr(self, "continuous_widget"):
+            self.continuous_widget.set_inline_images_enabled(self.show_inline_images)
+        self.show_toast("Inline Image Previews ON" if self.show_inline_images else "Inline Image Previews OFF")
+
+    def _on_inline_image_margins_needed(self):
+        if hasattr(self, "editor") and "![" in self.editor.toPlainText():
+            self._sync_all_block_alignments()
+
     def _apply_paragraph_dimming(self):
         if not hasattr(self, "editor"):
             return
+        find_sels = list(getattr(self, "_find_extra_selections", []))
         if not self.dim_paragraphs or self._loading:
-            self.editor.setExtraSelections([])
+            self.editor.setExtraSelections(find_sels)
             return
         doc = self.editor.document()
         cur_num = self.editor.textCursor().blockNumber()
@@ -2493,7 +2329,7 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin):
                 es.format = fmt
                 sels.append(es)
             blk = blk.next()
-        self.editor.setExtraSelections(sels)
+        self.editor.setExtraSelections(sels + find_sels)
 
     def _update_selection_word_count(self):
         if not hasattr(self, "sel_words_lbl"):
@@ -2513,7 +2349,7 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin):
     def _show_stage_pill_menu(self):
         if not self.tracker or not self.current_rel_path:
             return
-        menu = QMenu(self)
+        menu = QMenu(self.stage_pill_btn)
         cur = self.tracker.get_status(self.current_rel_path)
         for st in get_mode_cfg(self.app_mode)["stages"]:
             a = menu.addAction(st, lambda checked=False, s=st: self.set_item_stage(self.current_rel_path, s))
@@ -2544,7 +2380,7 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin):
         return out
 
     def _show_outline_menu(self):
-        menu = QMenu(self)
+        menu = QMenu(self.outline_btn)
         headings = self._collect_doc_headings()
         if not headings:
             a = menu.addAction("(No headings or scene breaks)")
@@ -2572,6 +2408,23 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin):
         save_cfg({"auto_minor_correct": self.auto_minor_correct})
         self.show_toast("Auto-Fix Apostrophes & Caps ON" if self.auto_minor_correct else "Auto-Fix Apostrophes & Caps OFF")
 
+    def set_editor_max_width(self, width_px):
+        w = max(520, min(1400, int(width_px)))
+        self.editor_max_width = w
+        if hasattr(self, "editor"):
+            self.editor.setMaximumWidth(w)
+            self.editor.setMinimumWidth(min(220, w))
+        if hasattr(self, "preview_browser"):
+            eff_w = max(w, 960) if (getattr(self, "_read_mode", False) and self.app_mode == "wiki") else w
+            self.preview_browser.setMaximumWidth(eff_w)
+            self.preview_browser.setMinimumWidth(min(220, eff_w))
+        if hasattr(self, "editor_stack"):
+            eff_w = max(w, 960) if (getattr(self, "_read_mode", False) and self.app_mode == "wiki") else w
+            self.editor_stack.setMaximumWidth(eff_w)
+            self.editor_stack.setMinimumWidth(min(220, eff_w))
+        save_cfg({"editor_max_width": w})
+        self.show_toast(f"Reading width: {w}px")
+
     def zoom_editor(self, delta):
         self._editor_zoom_delta = max(-6, min(20, self._editor_zoom_delta + int(delta)))
         new_sz = max(8, min(36, self.editor_font_size + self._editor_zoom_delta))
@@ -2581,13 +2434,14 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin):
             for k, v in self.text_styles.items()
         }
         self.highlighter.set_text_styles(scaled, muted_color=THEMES[self.current_theme]["muted"], bg_color=THEMES[self.current_theme]["bg_main"])
-        self.show_toast(f"Zoom: {new_sz} pt")
+        pct = int(round((new_sz / max(1, self.editor_font_size)) * 100))
+        self.show_toast(f"Zoom: {pct}% ({new_sz} pt)")
 
     def reset_editor_zoom(self):
         self._editor_zoom_delta = 0
         self.editor.setFont(QFont(self.editor_font_family, self.editor_font_size))
         self.highlighter.set_text_styles(self.text_styles, muted_color=THEMES[self.current_theme]["muted"], bg_color=THEMES[self.current_theme]["bg_main"])
-        self.show_toast(f"Zoom reset ({self.editor_font_size} pt)")
+        self.show_toast(f"Zoom: 100% ({self.editor_font_size} pt)")
 
     def cycle_chapter_stage(self):
         if not self.tracker or not self.current_rel_path:
@@ -2717,45 +2571,195 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin):
             edit_cur.endEditBlock()
         self.editor.setFocus()
 
+    def _active_find_target(self):
+        if getattr(self, "_read_mode", False) and hasattr(self, "preview_browser"):
+            return self.preview_browser
+        return self.editor
+
+    def _collect_doc_find_matches(self, target, needle, limit=2000):
+        if not needle or target is None:
+            return []
+        doc = target.document()
+        matches = []
+        pos = 0
+        while len(matches) < limit:
+            cur = doc.find(needle, pos)
+            if cur.isNull():
+                break
+            start = cur.selectionStart()
+            end = cur.selectionEnd()
+            if end <= start:
+                pos = max(pos + 1, end + 1)
+                continue
+            matches.append((start, end))
+            pos = end
+        return matches
+
+    def _clear_doc_find_highlights(self):
+        self._doc_find_matches = []
+        self._doc_find_idx = -1
+        self._find_extra_selections = []
+        if hasattr(self, "preview_browser"):
+            self.preview_browser.setExtraSelections([])
+        self._apply_paragraph_dimming()
+
+    def _apply_doc_find_highlights(self, target):
+        t = THEMES.get(self.current_theme, {})
+        acc = QColor(t.get("accent", "#89b4fa"))
+        inactive_bg = QColor(acc)
+        inactive_bg.setAlpha(65)
+        active_bg = QColor(acc)
+        active_bg.setAlpha(175)
+        active_fg = QColor(t.get("bg_bar", t.get("bg_main", "#11111b")))
+
+        doc = target.document()
+        sels = []
+        for idx, (start, end) in enumerate(self._doc_find_matches):
+            cur = QTextCursor(doc)
+            cur.setPosition(start)
+            cur.setPosition(end, QTextCursor.KeepAnchor)
+            es = QTextEdit.ExtraSelection()
+            es.cursor = cur
+            fmt = QTextCharFormat()
+            if idx == self._doc_find_idx:
+                fmt.setBackground(active_bg)
+                fmt.setForeground(active_fg)
+            else:
+                fmt.setBackground(inactive_bg)
+            es.format = fmt
+            sels.append(es)
+
+        if target is self.editor:
+            self._find_extra_selections = sels
+            self._apply_paragraph_dimming()
+        else:
+            target.setExtraSelections(sels)
+
+    def _center_cursor_in_widget(self, target):
+        target.ensureCursorVisible()
+        sb = target.verticalScrollBar()
+        vp = target.viewport()
+        if sb is None or vp is None or vp.height() <= 0:
+            return
+        cy = target.cursorRect().center().y()
+        desired = sb.value() + (cy - vp.height() // 2)
+        sb.setValue(max(sb.minimum(), min(sb.maximum(), desired)))
+
+    def _jump_to_doc_find_index(self, target, idx):
+        n = len(self._doc_find_matches)
+        if n == 0:
+            self._doc_find_idx = -1
+            self.doc_find_cnt.setText("0 / 0")
+            self._apply_doc_find_highlights(target)
+            return False
+        self._doc_find_idx = idx % n
+        start, end = self._doc_find_matches[self._doc_find_idx]
+        cur = QTextCursor(target.document())
+        cur.setPosition(start)
+        cur.setPosition(end, QTextCursor.KeepAnchor)
+        target.setTextCursor(cur)
+        self._center_cursor_in_widget(target)
+        self.doc_find_cnt.setText(f"{self._doc_find_idx + 1} / {n}")
+        self._apply_doc_find_highlights(target)
+        return True
+
+    def _on_doc_find_text_changed(self):
+        needle = self.doc_find_edit.text()
+        if not needle:
+            self._clear_doc_find_highlights()
+            self.doc_find_cnt.setText("0/0")
+            return
+        target = self._active_find_target()
+        matches = self._collect_doc_find_matches(target, needle)
+        self._doc_find_matches = matches
+        if not matches:
+            self._doc_find_idx = -1
+            self._find_extra_selections = []
+            if target is self.editor:
+                self._apply_paragraph_dimming()
+            else:
+                target.setExtraSelections([])
+            self.doc_find_cnt.setText("0 / 0")
+            return
+        cur_pos = target.textCursor().selectionStart()
+        first_idx = 0
+        for i, (start, _end) in enumerate(matches):
+            if start >= cur_pos:
+                first_idx = i
+                break
+        self._jump_to_doc_find_index(target, first_idx)
+
     def open_find_bar(self):
+        if getattr(self, "_continuous_mode", False) and hasattr(self, "continuous_widget"):
+            self.continuous_widget.open_find()
+            return
         self.find_bar.setVisible(True)
-        sel = self.editor.textCursor().selectedText()
+        target = self._active_find_target()
+        sel = target.textCursor().selectedText()
         if sel and "\u2029" not in sel:
+            self.doc_find_edit.blockSignals(True)
             self.doc_find_edit.setText(sel)
+            self.doc_find_edit.blockSignals(False)
         self.doc_find_edit.setFocus()
         self.doc_find_edit.selectAll()
-        self._update_doc_find_count()
+        self._on_doc_find_text_changed()
 
     def close_find_bar(self):
         self.find_bar.setVisible(False)
-        self.editor.setFocus()
+        self._clear_doc_find_highlights()
+        self._active_find_target().setFocus()
 
     def _update_doc_find_count(self):
         needle = self.doc_find_edit.text()
         if not needle:
             self.doc_find_cnt.setText("0/0")
             return
-        txt = self.editor.toPlainText().lower()
-        cnt = txt.count(needle.lower())
-        self.doc_find_cnt.setText(f"{cnt} match(es)")
+        target = self._active_find_target()
+        matches = self._collect_doc_find_matches(target, needle)
+        self._doc_find_matches = matches
+        n = len(matches)
+        if n == 0:
+            self._doc_find_idx = -1
+            self.doc_find_cnt.setText("0 / 0")
+        elif 0 <= self._doc_find_idx < n:
+            self.doc_find_cnt.setText(f"{self._doc_find_idx + 1} / {n}")
+        else:
+            self.doc_find_cnt.setText(f"{n} match(es)")
 
     def find_in_doc(self, forward=True):
         needle = self.doc_find_edit.text()
         if not needle:
             return False
-        flags = QTextDocument.FindFlag(0) if forward else QTextDocument.FindFlag.FindBackward
-        found = self.editor.find(needle, flags)
-        if not found:
-            cur = self.editor.textCursor()
-            cur.movePosition(QTextCursor.Start if forward else QTextCursor.End)
-            self.editor.setTextCursor(cur)
-            found = self.editor.find(needle, flags)
-        if found:
-            self.editor.ensureCursorVisible()
-        self._update_doc_find_count()
-        return found
+        target = self._active_find_target()
+        matches = self._collect_doc_find_matches(target, needle)
+        self._doc_find_matches = matches
+        n = len(matches)
+        if n == 0:
+            self._clear_doc_find_highlights()
+            self.doc_find_cnt.setText("0 / 0")
+            return False
+
+        cur = target.textCursor()
+        sel_start, sel_end = cur.selectionStart(), cur.selectionEnd()
+        if 0 <= self._doc_find_idx < n and (sel_start, sel_end) == matches[self._doc_find_idx]:
+            next_idx = (self._doc_find_idx + 1) % n if forward else (self._doc_find_idx - 1) % n
+        elif forward:
+            next_idx = 0
+            for i, (m_start, _m_end) in enumerate(matches):
+                if m_start >= sel_end:
+                    next_idx = i
+                    break
+        else:
+            next_idx = n - 1
+            for i in range(n - 1, -1, -1):
+                if matches[i][1] <= sel_start:
+                    next_idx = i
+                    break
+        return self._jump_to_doc_find_index(target, next_idx)
 
     def replace_in_doc_one(self):
+        if getattr(self, "_read_mode", False):
+            return
         needle = self.doc_find_edit.text()
         if not needle:
             return
@@ -2765,6 +2769,8 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin):
         self.find_in_doc(forward=True)
 
     def replace_in_doc_all(self):
+        if getattr(self, "_read_mode", False):
+            return
         needle = self.doc_find_edit.text()
         if not needle:
             return
@@ -2782,6 +2788,7 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin):
                 count += 1
         finally:
             edit_cur.endEditBlock()
+        self._clear_doc_find_highlights()
         self.doc_find_cnt.setText(f"Replaced {count}")
 
     def _refresh_ref_combo(self, rel_paths=None):
@@ -3264,8 +3271,71 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin):
         if self.is_dirty:
             self.save_current_chapter()
 
-    def save_current_chapter(self, show_toast_msg=False):
+    def _check_external_file_change(self, before_save=False):
+        if not self.tracker or not self.current_full_path or not os.path.isfile(self.current_full_path):
+            return False
+        if self._current_file_mtime is None:
+            return False
+        try:
+            disk_mtime = os.stat(self.current_full_path).st_mtime_ns
+        except OSError:
+            return False
+        if disk_mtime == self._current_file_mtime:
+            return False
+        if not self.is_dirty and not before_save:
+            self._reload_external_file_change(silent=True)
+            self.show_toast(f"Reloaded externally updated {os.path.basename(self.current_rel_path or '')}")
+            return False
+        if hasattr(self, "ext_change_bar"):
+            self.ext_change_bar.setVisible(True)
+        return True
+
+    def _reload_external_file_change(self, silent=False):
+        if not self.tracker or not self.current_full_path or not os.path.isfile(self.current_full_path):
+            return
+        with open(self.current_full_path, "r", encoding="utf-8", errors="replace") as f:
+            raw_content = f.read()
+        if is_encrypted_text(raw_content):
+            pw = self._session_passphrases.get(self.current_rel_path)
+            if not pw:
+                return
+            try:
+                content = decrypt_text(raw_content, pw)
+            except Exception:
+                return
+        else:
+            content = raw_content
+        self._loading = True
+        self.editor.setPlainText(content)
+        self._loading = False
+        self.is_dirty = False
+        try:
+            self._current_file_mtime = os.stat(self.current_full_path).st_mtime_ns
+        except OSError:
+            self._current_file_mtime = None
+        if hasattr(self, "ext_change_bar"):
+            self.ext_change_bar.setVisible(False)
+        self._update_window_title()
+        self._sync_all_block_alignments()
+        if self._read_mode:
+            self._refresh_read_preview()
+        if not silent:
+            self.show_toast("Reloaded latest file from disk")
+
+    def _keep_local_over_external_change(self):
+        if hasattr(self, "ext_change_bar"):
+            self.ext_change_bar.setVisible(False)
+        self.save_current_chapter(show_toast_msg=True, force=True)
+
+    def save_current_chapter(self, show_toast_msg=False, force=False):
+        if getattr(self, "_continuous_mode", False) and hasattr(self, "continuous_widget"):
+            saved = self.continuous_widget.save_all()
+            if show_toast_msg:
+                self.show_toast(f"Saved {len(saved)} section(s)" if saved else "All sections saved")
+            return
         if not self.tracker or not self.current_full_path or not self.current_rel_path:
+            return
+        if not force and self._check_external_file_change(before_save=True):
             return
         self.is_dirty = False
         self._update_window_title()
@@ -3276,6 +3346,12 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin):
         if pw:
             out_text = encrypt_text(text, pw)
         atomic_write_text(self.current_full_path, out_text)
+        try:
+            self._current_file_mtime = os.stat(self.current_full_path).st_mtime_ns
+        except OSError:
+            self._current_file_mtime = None
+        if hasattr(self, "ext_change_bar"):
+            self.ext_change_bar.setVisible(False)
         wc = count_words(text, exclude_references=(self.app_mode == "uni"), exclude_cover=(self.app_mode == "uni"))
         self.tracker.update_chapter_words(self.current_rel_path, wc)
         self.last_saved_str = datetime.datetime.now().strftime("%H:%M:%S")
@@ -3828,6 +3904,93 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin):
                 self.periodic_save_timer.stop()
             save_cfg({"autosave_idle_seconds": iv, "autosave_interval_seconds": mv * 60.0})
 
+    def _effective_backup_remote(self, project_folder=None):
+        folder = project_folder or (self.tracker.root_folder if self.tracker else "")
+        override = self.project_backup_remotes.get(os.path.abspath(folder), "") if folder else ""
+        return resolve_project_backup_target(
+            self.backup_remote,
+            folder,
+            per_project_subfolder=self.backup_per_project_subfolder,
+            override_remote=override,
+        )
+
+    def preview_cloud_backup_dry_run(self, remote_override=None):
+        if not self.tracker:
+            QMessageBox.information(self, "Preview Cloud Backup", "Open a project folder first.")
+            return
+        target = (remote_override or "").strip() or self._effective_backup_remote()
+        if not target:
+            QMessageBox.information(self, "Preview Cloud Backup", "Configure an rclone remote path first in Preferences.")
+            return
+        if not shutil.which("rclone"):
+            QMessageBox.warning(self, "rclone Not Found", "rclone is not installed.")
+            return
+        self.show_toast(f"Running dry-run preview for {target}...")
+        self._dry_run_worker = RcloneDryRunWorker(self.tracker.root_folder, target)
+
+        def _on_ok(summary):
+            dlg = QDialog(self)
+            dlg.setWindowTitle(f"Cloud Backup Preview — {target}")
+            dlg.resize(620, 420)
+            dl = QVBoxLayout(dlg)
+            dl.addWidget(QLabel(f"Dry-run comparison against <b>{target}</b> (nothing was uploaded):"))
+            out = QTextEdit()
+            out.setReadOnly(True)
+            out.setFont(QFont("Monospace", 9))
+            out.setPlainText(summary)
+            dl.addWidget(out, 1)
+            close_b = QPushButton("Close")
+            close_b.clicked.connect(dlg.accept)
+            dl.addWidget(close_b, 0, Qt.AlignRight)
+            dlg.exec()
+
+        def _on_fail(err):
+            QMessageBox.warning(self, "Dry-Run Failed", err)
+
+        self._dry_run_worker.finished_ok.connect(_on_ok)
+        self._dry_run_worker.failed.connect(_on_fail)
+        self._dry_run_worker.start()
+
+    def _reconnect_cloud_remote(self, remote_target, retry_backup=False):
+        remote_name = extract_rclone_remote_name(remote_target)
+        if not remote_name:
+            QMessageBox.information(
+                self, "Cloud Backup",
+                "Enter an rclone remote first (for example: gdrive:Quire/Backup).",
+            )
+            return
+        if not shutil.which("rclone"):
+            QMessageBox.warning(self, "rclone Not Found", "rclone is not installed.")
+            return
+        self.backup_btn.setEnabled(False)
+        self.backup_btn.setText("Reconnecting...")
+        self.stats_label.setText(f"Reconnecting {remote_name} in your browser...")
+        self._reconnect_worker = RcloneReconnectWorker(remote_name)
+
+        def _on_ok(rname):
+            self.backup_btn.setEnabled(True)
+            self.backup_btn.setText("Backup Now")
+            self.refresh_bottom_bar()
+            self.show_toast(f"Reconnected {rname}", duration_ms=4000)
+            if retry_backup:
+                self.run_cloud_backup(silent=False)
+
+        def _on_fail(err):
+            self.backup_btn.setEnabled(True)
+            self.backup_btn.setText("Backup Now")
+            self.refresh_bottom_bar()
+            QMessageBox.warning(
+                self,
+                "Reconnect Failed",
+                f"Could not reconnect {remote_name}.\n\n"
+                f"You can also run this in a terminal:\n  rclone config reconnect {remote_name}\n\n"
+                f"Details:\n{err}",
+            )
+
+        self._reconnect_worker.finished_ok.connect(_on_ok)
+        self._reconnect_worker.failed.connect(_on_fail)
+        self._reconnect_worker.start()
+
     def configure_cloud_backup(self):
         dest, ok = QInputDialog.getText(self, "Cloud Backup", "rclone destination:", text=self.backup_remote or PROFILE["cloud_placeholder"].removeprefix("e.g. "))
         if ok:
@@ -3839,16 +4002,18 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin):
     def run_cloud_backup(self, silent=False):
         if not self.tracker:
             return
-        if not self.backup_remote:
+        target = self._effective_backup_remote()
+        if not target:
             self.configure_cloud_backup()
-            if not self.backup_remote:
+            target = self._effective_backup_remote()
+            if not target:
                 return
         self.save_current_chapter()
         self.save_notes()
         self.backup_btn.setEnabled(False)
         self.backup_btn.setText("Backing up...")
         self.stats_label.setText("Backing up to cloud & syncing dictionary...")
-        self.backup_worker = CloudBackupWorker(self.tracker.root_folder, self.backup_remote)
+        self.backup_worker = CloudBackupWorker(self.tracker.root_folder, target)
         def _on_bkp_conflict(newer_list):
             if not newer_list:
                 return
@@ -3880,7 +4045,23 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin):
             self.backup_btn.setEnabled(True)
             self.backup_btn.setText("Backup Now")
             self.refresh_bottom_bar()
-            QMessageBox.warning(self, "Backup Error", err)
+            rname = extract_rclone_remote_name(target)
+            if is_rclone_auth_error(err) and rname:
+                msg = QMessageBox(
+                    QMessageBox.Warning,
+                    "Cloud Login Expired",
+                    f"Your cloud login for '{rname}' has expired.\n\n"
+                    f"Click 'Reconnect Now' to sign back in via your browser and retry the backup.",
+                    parent=self,
+                )
+                msg.setDetailedText(err)
+                reconnect_btn = msg.addButton("Reconnect Now", QMessageBox.AcceptRole)
+                msg.addButton(QMessageBox.Cancel)
+                msg.exec()
+                if msg.clickedButton() is reconnect_btn:
+                    self._reconnect_cloud_remote(target, retry_backup=True)
+            else:
+                QMessageBox.warning(self, "Backup Error", err)
         self.backup_worker.conflict_warning.connect(_on_bkp_conflict)
         self.backup_worker.finished_ok.connect(_on_bkp_ok)
         self.backup_worker.failed.connect(_on_bkp_fail)
@@ -3914,558 +4095,11 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin):
             self.reload_tree()
         SnapshotDialog(self, self.tracker.root_folder, rel_p, cur_txt, _rest).exec()
 
-    def _sync_pane_expand_bars(self):
-        if not hasattr(self, "left_expand_btn"):
-            return
-        left_hidden = any(
-            (name == "chapters" and not self._show_left_pane) or (name == "notes" and not self._show_notes_pane)
-            for name, pos in self.panel_layout.items()
-            if name in ("chapters", "notes") and pos == "left"
-        )
-        right_hidden = any(
-            (name == "chapters" and not self._show_left_pane) or (name == "notes" and not self._show_notes_pane)
-            for name, pos in self.panel_layout.items()
-            if name in ("chapters", "notes") and pos == "right"
-        )
-        self.left_expand_btn.setVisible(self.focus_mode or left_hidden)
-        self.right_expand_btn.setVisible(self.focus_mode or right_hidden)
-        if hasattr(self, "bottom_expand_btn"):
-            has_hidden_bottom = (
-                (self.panel_layout["notes"] == "bottom" and not self._show_notes_pane)
-                or (self.panel_layout["timeline"] == "bottom" and not self._show_timeline_dock)
-            )
-            self.bottom_expand_btn.setVisible(has_hidden_bottom and self.bottom_dock.isHidden())
-
-    def _expand_side(self, side):
-        if self.focus_mode:
-            self.focus_act.trigger()
-            return
-        if self.panel_layout["chapters"] == side and not self._show_left_pane:
-            self.toggle_left_pane(True)
-        if self.panel_layout["notes"] == side and not self._show_notes_pane:
-            self.toggle_notes_pane(True)
-
-    def _hide_bottom_dock(self):
-        if self.panel_layout["notes"] == "bottom" and self._show_notes_pane:
-            self._show_notes_pane = False
-            self.toggle_notes_act.setChecked(False)
-            self.notes_pane_btn.blockSignals(True)
-            self.notes_pane_btn.setChecked(False)
-            self.notes_pane_btn.blockSignals(False)
-        if self.panel_layout["timeline"] == "bottom" and self._show_timeline_dock:
-            self._show_timeline_dock = False
-            if hasattr(self, "timeline_pane_btn"):
-                self.timeline_pane_btn.blockSignals(True)
-                self.timeline_pane_btn.setChecked(False)
-                self.timeline_pane_btn.blockSignals(False)
-        self._apply_panel_layout(save=True)
-
-    def _expand_bottom_dock(self):
-        if self.panel_layout["timeline"] == "bottom":
-            self._show_timeline_dock = True
-        if self.panel_layout["notes"] == "bottom":
-            self._show_notes_pane = True
-            self.toggle_notes_act.setChecked(True)
-            self.notes_pane_btn.blockSignals(True)
-            self.notes_pane_btn.setChecked(True)
-            self.notes_pane_btn.blockSignals(False)
-        self._apply_panel_layout(save=True)
-
-    def _sync_layout_menu_checks(self):
-        for (panel, pos), act in getattr(self, "_layout_acts", {}).items():
-            act.setChecked(self.panel_layout.get(panel) == pos)
-
-    def _ensure_companion_window(self):
-        if self._companion_win is None:
-            self._companion_win = CompanionPanelsWindow(
-                self,
-                arrangement=self.companion_arrangement,
-                on_dock_all=self.dock_all_companion_panels,
-                on_arrangement_changed=self._on_companion_arrangement_changed,
-                on_save_geometry=self._save_companion_geometry,
-            )
-            self._companion_win.setStyleSheet(build_stylesheet(THEMES[self.current_theme]))
-            if isinstance(self._companion_size, list) and len(self._companion_size) == 2:
-                self._companion_win.resize(
-                    max(360, min(3840, int(self._companion_size[0]))),
-                    max(320, min(2160, int(self._companion_size[1]))),
-                )
-            if isinstance(self._companion_pos, list) and len(self._companion_pos) == 2:
-                self._companion_win.move(int(self._companion_pos[0]), int(self._companion_pos[1]))
-        return self._companion_win
-
-    def _on_companion_arrangement_changed(self, arr):
-        self.companion_arrangement = arr
-        save_cfg({"companion_arrangement": arr})
-
-    def _save_companion_geometry(self):
-        if self._companion_win is None:
-            return
-        self._companion_size = [self._companion_win.width(), self._companion_win.height()]
-        self._companion_pos = [self._companion_win.x(), self._companion_win.y()]
-        save_cfg({
-            "companion_window_size": self._companion_size,
-            "companion_window_pos": self._companion_pos,
-        })
-
-    def _toggle_panel_companion(self, panel):
-        if self.panel_layout.get(panel) == "companion":
-            default_pos = {"chapters": "left", "notes": "right", "timeline": "bottom"}.get(panel, "right")
-            self.set_panel_location(panel, default_pos)
-        else:
-            self.set_panel_location(panel, "companion")
-
-    def _toggle_companion_arrangement(self):
-        new_arr = "tabs" if self.companion_arrangement == "split" else "split"
-        self.companion_arrangement = new_arr
-        if self._companion_win is not None:
-            self._companion_win.set_arrangement(new_arr, notify=False)
-        save_cfg({"companion_arrangement": new_arr})
-        self.show_toast(f"Companion Window: {'Tabbed' if new_arr == 'tabs' else 'Side-by-Side'}")
-
-    def send_all_panels_to_companion(self):
-        if self._timeline_dlg is not None:
-            self._timeline_dlg.close()
-            self._timeline_dlg = None
-        self.panel_layout["chapters"] = "companion"
-        self.panel_layout["notes"] = "companion"
-        self.panel_layout["timeline"] = "companion"
-        self._show_left_pane = True
-        self._show_notes_pane = True
-        self._show_timeline_dock = True
-        self._apply_panel_layout(save=True)
-        self.show_toast("Sent all panels to Companion Window (drag to 2nd screen)")
-
-    def dock_all_companion_panels(self):
-        defaults = {"chapters": "left", "notes": "right", "timeline": "bottom"}
-        changed = False
-        for k, dpos in defaults.items():
-            if self.panel_layout.get(k) == "companion":
-                self.panel_layout[k] = dpos
-                changed = True
-        if changed:
-            self._show_left_pane = True
-            self._show_notes_pane = True
-        if self._map_in_companion:
-            self._map_in_companion = False
-            if hasattr(self, "act_map_companion"):
-                self.act_map_companion.setChecked(False)
-        self._apply_panel_layout(save=True)
-        self._apply_initial_splitter_sizes(use_saved=False)
-        self.show_toast("Docked companion panels back to main window")
-
-    def _apply_panel_layout(self, save=True):
-        if not hasattr(self, "splitter") or not hasattr(self, "bottom_tabs"):
-            return
-        # Detach docked/companion widgets cleanly before reparenting
-        if self._companion_win is not None:
-            self._companion_win.detach_all()
-        nb_idx = self.bottom_tabs.indexOf(self.notes_box)
-        if nb_idx != -1:
-            self.bottom_tabs.removeTab(nb_idx)
-        if self._timeline_widget is not None:
-            tl_idx = self.bottom_tabs.indexOf(self._timeline_widget)
-            if tl_idx != -1:
-                self.bottom_tabs.removeTab(tl_idx)
-
-        left_widgets = []
-        right_widgets = []
-        companion_panels = []
-        ch_pos = self.panel_layout["chapters"]
-        nt_pos = self.panel_layout["notes"]
-        tl_pos = self.panel_layout["timeline"]
-
-        if ch_pos == "left":
-            left_widgets.append(self.left_box)
-        elif ch_pos == "right":
-            right_widgets.append(self.left_box)
-        elif ch_pos == "companion":
-            companion_panels.append(("chapters", "Chapters", self.left_box))
-
-        if nt_pos == "left":
-            left_widgets.append(self.notes_box)
-        elif nt_pos == "right":
-            right_widgets.append(self.notes_box)
-        elif nt_pos == "companion":
-            companion_panels.append(("notes", "Notes & Worldbuilding", self.notes_box))
-
-        ordered = left_widgets + [self.center_box] + right_widgets
-        for i, w in enumerate(ordered):
-            if self.splitter.indexOf(w) != i:
-                self.splitter.insertWidget(i, w)
-        for i, w in enumerate(ordered):
-            self.splitter.setStretchFactor(i, 5 if w is self.center_box else 1)
-
-        if ch_pos == "companion":
-            self.left_box.setVisible(True)
-        else:
-            self.left_box.setVisible(False if self.focus_mode else self._show_left_pane)
-
-        if nt_pos == "companion":
-            self.notes_box.setVisible(True)
-        elif nt_pos == "bottom":
-            if self._show_notes_pane and not self.focus_mode:
-                self.bottom_tabs.addTab(self.notes_box, "Notes && Worldbuilding")
-                self.notes_box.setVisible(True)
-            else:
-                self.notes_box.setVisible(False)
-        else:
-            self.notes_box.setVisible(False if self.focus_mode else self._show_notes_pane)
-
-        if self.app_mode in TIMELINE_MODES:
-            if tl_pos == "bottom" and self._show_timeline_dock and not self.focus_mode:
-                if self.tracker is not None:
-                    self._mount_bottom_timeline(select_tab=False)
-            elif tl_pos == "companion" and self.tracker is not None:
-                self._ensure_timeline_widget()
-                if self._timeline_widget is not None:
-                    self._timeline_widget.setVisible(True)
-                    companion_panels.append(("timeline", "Story Timeline", self._timeline_widget))
-
-        if not IS_PUBLIC and self._map_in_companion and self.tracker is not None:
-            from sardinia_map import SardiniaMapWidget
-            root = self.tracker.root_folder
-            if self._sardinia_map_widget is None or self._sardinia_map_widget.root_folder != root:
-                if self._sardinia_map_widget is not None:
-                    self._sardinia_map_widget.deleteLater()
-                self._sardinia_map_widget = SardiniaMapWidget(
-                    None,
-                    root,
-                    on_open_chapter=self._open_chapter_rel,
-                    on_open_wiki_link=self._open_wiki_link,
-                    on_open_abs_note=self._open_abs_in_split_view,
-                    on_timeline_updated=self._reload_timeline_views,
-                    on_toggle_companion=lambda: self.toggle_sardinia_map_companion(False),
-                    dock_mode="companion",
-                )
-            self._sardinia_map_widget.set_dock_mode("companion")
-            self._sardinia_map_widget.setVisible(True)
-            companion_panels.append(("sardinia_map", "Sardinia 1347 Map", self._sardinia_map_widget))
-
-        if companion_panels:
-            cwin = self._ensure_companion_window()
-            cwin.set_panels(companion_panels)
-            cwin.show()
-            cwin.raise_()
-        elif self._companion_win is not None:
-            self._companion_win.hide()
-
-        show_bottom = self.bottom_tabs.count() > 0 and not self.focus_mode
-        self.bottom_dock.setVisible(show_bottom)
-        if show_bottom:
-            sizes = self.v_splitter.sizes()
-            if len(sizes) == 2 and sizes[1] < 120:
-                total = max(500, sum(sizes))
-                self.v_splitter.setSizes([int(total * 0.72), int(total * 0.28)])
-
-        if hasattr(self, "timeline_pane_btn"):
-            self.timeline_pane_btn.blockSignals(True)
-            self.timeline_pane_btn.setChecked(self._show_timeline_dock)
-            self.timeline_pane_btn.blockSignals(False)
-
-        if hasattr(self, "left_hide_btn"):
-            self.left_hide_btn.setVisible(ch_pos != "companion")
-            self.left_hide_btn.setText("«" if ch_pos == "left" else "»")
-        if hasattr(self, "left_popout_btn"):
-            self.left_popout_btn.setText("↙" if ch_pos == "companion" else "↗")
-            self.left_popout_btn.setToolTip(
-                "Dock Chapters back to main window" if ch_pos == "companion" else "Move Chapters to Companion Window (2nd Screen)"
-            )
-        if hasattr(self, "notes_hide_btn"):
-            self.notes_hide_btn.setVisible(nt_pos != "companion")
-            self.notes_hide_btn.setText("»" if nt_pos == "right" else ("«" if nt_pos == "left" else "▾"))
-        if hasattr(self, "notes_popout_btn"):
-            self.notes_popout_btn.setText("↙" if nt_pos == "companion" else "↗")
-            self.notes_popout_btn.setToolTip(
-                "Dock Notes & Worldbuilding back to main window" if nt_pos == "companion" else "Move Notes & Worldbuilding to Companion Window (2nd Screen)"
-            )
-        self._sync_layout_menu_checks()
-        self._sync_pane_expand_bars()
-        self._update_responsive_panels()
-        if save:
-            save_cfg({"panel_layout": self.panel_layout, "show_timeline_dock": self._show_timeline_dock})
-
-    def _capture_splitter_ratios(self):
-        if self._restoring_splitters:
-            return
-        if hasattr(self, "splitter"):
-            sizes = self.splitter.sizes()
-            tot = sum(sizes)
-            if tot > 200 and all(s >= 0 for s in sizes) and not any(self.splitter.widget(i).isHidden() for i in range(self.splitter.count())):
-                self._saved_splitter_ratios = [round(s / tot, 4) for s in sizes]
-        if hasattr(self, "v_splitter") and self.bottom_dock.isVisible():
-            vs = self.v_splitter.sizes()
-            vtot = sum(vs)
-            if len(vs) == 2 and vtot > 200:
-                self._saved_v_ratio = round(max(0.45, min(0.85, vs[0] / vtot)), 4)
-
-    def _apply_initial_splitter_sizes(self, use_saved=True):
-        if not hasattr(self, "splitter"):
-            return
-        self._restoring_splitters = True
-        try:
-            total_w = self.splitter.width() if self.splitter.width() > 300 else max(900, self.width())
-            sizes = None
-            n = self.splitter.count()
-            c_idx = self.splitter.indexOf(self.center_box)
-            if (
-                use_saved
-                and isinstance(self._saved_splitter_ratios, list)
-                and len(self._saved_splitter_ratios) == n
-                and 0 <= c_idx < n
-                and self._saved_splitter_ratios[c_idx] >= 0.30
-                and not any(self.splitter.widget(i).isHidden() for i in range(n))
-            ):
-                rsum = sum(self._saved_splitter_ratios) or 1.0
-                sizes = [int(total_w * (r / rsum)) for r in self._saved_splitter_ratios]
-            if sizes is None:
-                sizes = []
-                side_sum = 0
-                center_idx = -1
-                for i in range(n):
-                    w = self.splitter.widget(i)
-                    if w is self.center_box:
-                        center_idx = i
-                        sizes.append(0)
-                    elif w.isHidden():
-                        sizes.append(0)
-                    elif w is self.left_box:
-                        lw = min(220, max(160, int(total_w * 0.16)))
-                        sizes.append(lw)
-                        side_sum += lw
-                    elif w is self.notes_box:
-                        nw = min(260, max(180, int(total_w * 0.19)))
-                        sizes.append(nw)
-                        side_sum += nw
-                    else:
-                        ow = min(220, max(140, int(total_w * 0.16)))
-                        sizes.append(ow)
-                        side_sum += ow
-                if center_idx != -1:
-                    sizes[center_idx] = max(360, total_w - side_sum)
-            self.splitter.setSizes(sizes)
-            if hasattr(self, "v_splitter") and self.bottom_dock.isVisible():
-                total_h = self.v_splitter.height() if self.v_splitter.height() > 200 else max(600, self.height())
-                vr = self._saved_v_ratio if (use_saved and self._saved_v_ratio is not None) else 0.74
-                vr = max(0.45, min(0.85, vr))
-                self.v_splitter.setSizes([int(total_h * vr), int(total_h * (1.0 - vr))])
-        finally:
-            self._restoring_splitters = False
-        self._update_responsive_panels()
-
-    def _update_responsive_panels(self, left_w=None, center_w=None, notes_w=None, win_w=None):
-        if not hasattr(self, "tree") or not hasattr(self, "stats_label"):
-            return
-        lw = self.left_box.width() if left_w is None else left_w
-        cw = self.center_box.width() if center_w is None else center_w
-        nw = self.notes_box.width() if notes_w is None else notes_w
-        ww = self.width() if win_w is None else win_w
-
-        # Chapters Sidebar
-        if lw > 0:
-            is_uni = (self.app_mode == "uni")
-            self.left_hdr.setVisible(lw >= 155)
-            self.tree.setColumnHidden(2, lw < 245)
-            self.tree.setColumnHidden(1, lw < 185)
-            self.up_btn.setVisible(lw >= (310 if is_uni else 245))
-            self.down_btn.setVisible(lw >= (310 if is_uni else 245))
-            self.status_btn.setVisible(lw >= (250 if is_uni else 185))
-            if is_uni:
-                self.new_ch_btn.setText("+ New" if lw < 215 else get_mode_cfg("uni")["new_btn"])
-                self.new_lec_btn.setText("+ Lec" if lw < 215 else "+ Lecture")
-
-        # Editor Format Bar
-        if cw > 0:
-            med_c = cw < 720
-            narrow_c = cw < 520
-            self.split_btn.setVisible(not med_c)
-            self.styles_cfg_btn.setVisible(not med_c)
-            for ib in self.inline_btns[2:]:
-                ib.setVisible(not med_c)
-            for ab in self.align_btns.values():
-                ab.setVisible(not narrow_c)
-            self.fmt_sep1.setVisible(not narrow_c)
-            if hasattr(self, "outline_btn"):
-                self.outline_btn.setVisible(cw >= 480 and self.tracker is not None)
-
-        # Notes & Worldbuilding Pane
-        if nw > 0:
-            med_n = nw < 260
-            narrow_n = nw < 215
-            self.notes_hdr.setVisible(not med_n)
-            self.chapter_note_lbl.setVisible(not med_n)
-            self.reopen_tabs_btn.setText("+" if med_n else "+ Tabs")
-            self.apa_src_btn.setVisible(not narrow_n)
-            self.apa_sort_btn.setVisible(not narrow_n)
-
-        # Bottom Status Bar
-        if ww > 0:
-            self.pause_btn.setVisible(ww >= 780)
-            self.backup_btn.setVisible(ww >= 660)
-            self.sprint_btn.setVisible(ww >= 540)
-            if hasattr(self, "save_dot_lbl"):
-                self.save_dot_lbl.setVisible(ww >= 700)
-            if hasattr(self, "daily_goal_bar") and ww < 900:
-                self.daily_goal_bar.setVisible(False)
-
-        if self._timeline_widget is not None:
-            self._timeline_widget.update_responsive_layout()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self._update_responsive_panels()
 
-    def set_panel_location(self, panel, location):
-        valid = {
-            "chapters": ("left", "right", "companion"),
-            "notes": ("left", "right", "bottom", "companion"),
-            "timeline": ("bottom", "popout", "companion"),
-        }
-        if panel not in valid or location not in valid[panel]:
-            return
-        prev = self.panel_layout.get(panel)
-        self.panel_layout[panel] = location
-        if panel == "timeline":
-            if location in ("bottom", "companion"):
-                if self._timeline_dlg is not None:
-                    self._timeline_dlg.close()
-                    self._timeline_dlg = None
-                self._show_timeline_dock = True
-                self._apply_panel_layout(save=True)
-                if location == "bottom" and self.tracker is not None and self._timeline_widget is not None:
-                    self.bottom_tabs.setCurrentWidget(self._timeline_widget)
-                self.show_toast("Story Timeline → Companion Window" if location == "companion" else "Story Timeline docked at bottom")
-            else:
-                self._show_timeline_dock = False
-                self._apply_panel_layout(save=True)
-                if prev != "popout" and self.tracker is not None:
-                    self.open_story_timeline()
-                self.show_toast("Story Timeline popped out")
-            return
-        if panel == "notes" and location == "bottom":
-            self._show_notes_pane = True
-        if location == "companion":
-            if panel == "chapters":
-                self._show_left_pane = True
-            elif panel == "notes":
-                self._show_notes_pane = True
-        self._apply_panel_layout(save=True)
-        label = "Companion Window (2nd Screen)" if location == "companion" else location.title()
-        self.show_toast(f"Moved {panel.title()} panel → {label}")
-
-    def swap_side_panels(self):
-        ch_pos = self.panel_layout["chapters"]
-        nt_pos = self.panel_layout["notes"]
-        self.panel_layout["chapters"] = "right" if ch_pos == "left" else "left"
-        if nt_pos in ("left", "right"):
-            self.panel_layout["notes"] = "right" if nt_pos == "left" else "left"
-        self._apply_panel_layout(save=True)
-        self.show_toast("Swapped left & right panels")
-
-    def reset_panel_layout(self):
-        self.panel_layout = {"chapters": "left", "notes": "right", "timeline": "bottom"}
-        self._show_left_pane = True
-        self._show_notes_pane = True
-        self._saved_splitter_ratios = None
-        self._saved_v_ratio = None
-        save_cfg({"splitter_ratios": None, "v_splitter_ratio": None})
-        self._apply_panel_layout(save=True)
-        self._apply_initial_splitter_sizes(use_saved=False)
-        self.show_toast("Reset default panel layout")
-
-    def _on_timeline_btn_toggled(self, checked):
-        if self.panel_layout["timeline"] == "bottom":
-            self.toggle_timeline_dock(checked)
-        elif checked:
-            self.open_story_timeline()
-        elif self._timeline_dlg is not None:
-            self._timeline_dlg.close()
-
-    def toggle_timeline_dock(self, checked):
-        self._show_timeline_dock = bool(checked)
-        self._apply_panel_layout(save=True)
-        if self._show_timeline_dock and self._timeline_widget is not None:
-            self.bottom_tabs.setCurrentWidget(self._timeline_widget)
-
-    def _collect_timeline_chapters(self):
-        if not self.tracker:
-            return []
-        chapters = []
-        root = self.tracker.root_folder
-        for dp, dns, fns in os.walk(root):
-            dns[:] = sorted([d for d in dns if not d.startswith(".")])
-            for fn in sorted(fns):
-                if fn.lower().endswith(".md") and not fn.startswith(".") and fn != "worldbuilding_notes.md":
-                    rel = os.path.relpath(os.path.join(dp, fn), root)
-                    if not self.tracker.is_ignored(rel):
-                        chapters.append(rel)
-        order_map = {p: i for i, p in enumerate(self.tracker.data.get("chapter_order", []))}
-        chapters.sort(key=lambda r: (order_map.get(r, 999999), r))
-        return chapters
-
-    def _sync_timeline_chapters(self, chapters=None):
-        ch_list = list(chapters) if chapters is not None else self._collect_timeline_chapters()
-        if self._timeline_widget is not None:
-            self._timeline_widget.set_chapters(ch_list)
-        if self._timeline_dlg is not None:
-            self._timeline_dlg.widget.set_chapters(ch_list)
-
-    def _reload_timeline_note_tab(self):
-        if self.tracker and "timeline" in self.note_editors:
-            fp = os.path.join(self.tracker.root_folder, ".notes", "timeline.md")
-            if os.path.isfile(fp):
-                self._loading = True
-                with open(fp, "r", encoding="utf-8", errors="replace") as f:
-                    self.note_editors["timeline"].setPlainText(f.read())
-                self._loading = False
-        self.show_toast("Exported timeline to .notes/timeline.md")
-
-    def _ensure_timeline_widget(self):
-        if not self.tracker:
-            return None
-        root = self.tracker.root_folder
-        if self._timeline_widget is None or self._timeline_widget.root_folder != root:
-            if self._timeline_widget is not None:
-                old_idx = self.bottom_tabs.indexOf(self._timeline_widget)
-                if old_idx != -1:
-                    self.bottom_tabs.removeTab(old_idx)
-                self._timeline_widget.deleteLater()
-            self._timeline_widget = TimelineWidget(
-                self.bottom_tabs,
-                root,
-                chapters=self._collect_timeline_chapters(),
-                on_jump_chapter=self._open_chapter_rel,
-                theme=THEMES[self.current_theme],
-                on_timeline_md_exported=self._reload_timeline_note_tab,
-                on_toggle_dock=lambda: self.set_panel_location("timeline", "popout"),
-                dock_mode="bottom",
-                on_close=lambda: self.set_panel_location("timeline", "bottom") if self.panel_layout.get("timeline") == "companion" else self.toggle_timeline_dock(False),
-            )
-        return self._timeline_widget
-
-    def _mount_bottom_timeline(self, select_tab=True):
-        if not self.tracker:
-            return
-        tw = self._ensure_timeline_widget()
-        if tw is None:
-            return
-        if self.bottom_tabs.indexOf(tw) == -1:
-            self.bottom_tabs.insertTab(0, tw, "Story Timeline")
-        if select_tab:
-            self.bottom_tabs.setCurrentWidget(tw)
-
-    def toggle_focus_mode(self, checked):
-        self.focus_mode = checked
-        if hasattr(self, "workspace_bar"):
-            self.workspace_bar.setVisible(not self.focus_mode)
-        self._apply_panel_layout(save=False)
-        self.left_pane_btn.blockSignals(True)
-        self.left_pane_btn.setChecked(not self.left_box.isHidden())
-        self.left_pane_btn.blockSignals(False)
-        self.notes_pane_btn.blockSignals(True)
-        self.notes_pane_btn.setChecked(not self.notes_box.isHidden())
-        self.notes_pane_btn.blockSignals(False)
-        self._sync_pane_expand_bars()
 
     def configure_typography(self):
         dlg = TextStylesDialog(self, self.text_styles, self.editor_max_width, self.book_paragraph_style, self.editor_line_spacing)
@@ -4566,6 +4200,36 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin):
                 add_act = QAction(f"Add '{w}' to Dictionary", menu)
                 add_act.triggered.connect(lambda checked=False, word=w: (add_custom_word(word), self.highlighter.rehighlight()))
                 menu.insertAction(first, add_act)
+        # Wiki-link quick open if cursor sits on [[Target]]
+        col = cur.positionInBlock()
+        for m in re.finditer(r"\[\[([^\[\]:\n]+)\]\]", blk_text):
+            if m.start() <= col <= m.end():
+                tgt = m.group(1).strip()
+                first = menu.actions()[0] if menu.actions() else None
+                wl_act = QAction(f"Open [[{tgt}]]", menu)
+                wl_act.triggered.connect(lambda checked=False, t=tgt: self._open_wiki_link(t))
+                menu.insertAction(first, wl_act)
+                break
+        cb_txt = QApplication.clipboard().text()
+        if cb_txt:
+            menu.addSeparator()
+            paste_plain = QAction("Paste as Plain Text", menu)
+            paste_plain.triggered.connect(lambda checked=False, pt=cb_txt: self.editor.textCursor().insertText(pt))
+            menu.addAction(paste_plain)
+        ins_menu = menu.addMenu("Insert")
+        ins_menu.addAction(
+            "Callout Box (> [!NOTE])",
+            lambda: self.editor.textCursor().insertText("\n> [!NOTE] Note Title\n> Details here.\n"),
+        )
+        ins_menu.addAction(
+            "Mermaid Flowchart Template",
+            lambda: self.editor.textCursor().insertText(
+                "\n```mermaid\nflowchart TD\n    A([Start]) --> B{Decision?}\n    B -->|Yes| C[Done]\n    B -->|No| A\n```\n"
+            ),
+        )
+        ins_menu.addAction("Markdown Table...", self.open_table_builder)
+        ins_menu.addAction("Image File...", self.insert_local_image)
+        ins_menu.addAction("Footnote ([^1])", self.insert_footnote)
         menu.exec(self.editor.mapToGlobal(pos))
 
     def toggle_spellcheck(self, checked):
@@ -4666,194 +4330,6 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin):
             default_arc=default_arc,
         ).exec()
 
-    def _build_help_pages(self):
-        overview_md = f"""# {PROFILE['app_name']} — Overview & Shortcuts
-
-## 1. Keyboard Shortcuts
-- **F1**: Open this User Guide & Mode How-Tos
-- **Ctrl + Tab / Ctrl + Shift + Tab**: Switch to next / previous Workspace Tab
-- **Ctrl + W**: Close current Workspace Tab
-- **Ctrl + P**: Command Palette (Quick Switcher for files, notes & commands)
-- **Ctrl + O**: Open Project Folder
-- **Ctrl + S**: Save current document immediately
-- **Ctrl + N**: Create new document
-- **Ctrl + E**: Open Export Studio (`.pdf`, `.odt`, `.docx`, `.epub`, `.md`)
-- **Ctrl + B**: Backup project & dictionary to cloud now
-- **Ctrl + F**: Find & Replace in current document
-- **Ctrl + Shift + F**: Find & Replace across the whole project (auto-snapshots first)
-- **Ctrl + Shift + H**: Search Across Project (with line snippets across docs & `.notes/world/`)
-- **Ctrl + Shift + M**: Draft Markers & Comment Navigator (`[[TODO: ...]]`, `[[CHECK: ...]]`, etc.)
-- **Ctrl + Shift + L**: Continuity & Research Lookup
-- **Ctrl + Shift + T**: Story Timeline (narrative/story modes: Novel, Campaign, Screenplay, Short Story, Narrative)
-- **Ctrl + Shift + V**: Toggle Reading / Preview Mode (**Browse Wiki** in Wiki Mode)
-- **Alt + Left / Alt + Right**: Go Back / Forward inside **Browse Wiki** mode
-- **Ctrl + Shift + R**: Lecture Notes & Source Library (with BibTeX import)
-- **Ctrl + Shift + A**: AI Deep Review / Prompt Builder (auto-detects local CLIs or Copy & Paste)
-- **Ctrl + Shift + G**: TTRPG GM Toolkit (Dice, Combat, Party, Clocks)
-- **Shift + F7**: Interactive Spellcheck Walkthrough
-- **F7**: Run NZ English Prose, Tense, Style & Tone Check
-- **Ctrl + T**: Start / Stop Writing Sprint timer
-- **Ctrl + G**: Edit Daily, Weekly, **Writing Days per Week**, **Streak Day Minimum** & Total word goals
-- **Ctrl + H**: Open Writing History, **App-Wide Streaks** & 12-Week Heatmap
-- **Ctrl + Shift + W**: Detailed Progress & Completion Projections report
-- **Ctrl + Shift + S**: Toggle left-hand sidebar
-- **Ctrl + Shift + N**: Toggle right-hand Notes drawer
-- **Ctrl + \\\\**: Toggle Side-by-Side Reference / Image Map View
-- **F11**: Focus Mode (hide left & right sidebars)
-- **Shift + F11**: Fullscreen Window (remembered across launches)
-- **Ctrl + = / Ctrl + - / Ctrl + 0**: Zoom In / Out / Reset Editor Zoom
-- **Ctrl + R**: Full App Refresh (reload files, notes, dictionary, theme & timeline)
-- **Ctrl + ,**: Open Unified Preferences (including Enabled Modes & Format Bar)
-
-## 2. Switching & Enabling Modes
-Use the **top Workspace Tab Bar** (`+` button) to keep multiple projects or modes open simultaneously and swap with a single click (`Ctrl + Tab` / `Ctrl + Shift + Tab`, `Ctrl + W` to close). You can also switch the current tab's mode under **Project → Switch Mode** and hide modes you don't use inside **Preferences → Writing & Panels → Enabled Modes**.
-
-## 3. Timers, Autosave, Atomic Saves & Backups
-- **Smart Activity Clock**: Auto-pauses after 15 seconds of inactivity (`[IDLE]`).
-- **Dual Autosave**: Saves 3 seconds after you stop typing and every 1 minute during continuous writing.
-- **Atomic Saves**: Chapters, notes, config, word logs, dictionaries, and timelines save via a temp file + atomic swap to prevent corruption on crash or power loss.
-- **Standalone / Cloud Sync**: Uses ordered `rclone copy --update --filter` rules to prevent overwriting newer files edited on another device while keeping hidden files (like `.snapshots/`) out of backups. Also merges your word log and custom dictionary two-way.
-"""
-
-        markers_md = """# Markers, [[Links]] & #Tags
-
-Use simple bracket and hash syntax directly in your prose. Everything stays plain Markdown so your files remain portable.
-
-## 1. Inline Draft Markers (`[[TODO: ...]]`, `[[CHECK: ...]]`, etc.)
-- Wrap reminders or revision notes anywhere in double brackets, for example:
-  - `[[TODO: Tighten this dialogue beat]]`
-  - `[[CHECK: Verify historical date]]`
-  - `[[FIX: Aria's eye colour]]`
-  - `[[NOTE: Foreshadow the harbour fire]]`
-- **How they behave:**
-  - Highlighted visually inside the editor so they stand out while drafting.
-  - **Automatically excluded** from chapter, project, and assessment word counts.
-  - **Automatically stripped** when exporting (`.pdf`, `.odt`, `.docx`, `.epub`, `.md`), printing, or running **Copy as Clean HTML**.
-- **Draft Markers & Comments Navigator (`Ctrl + Shift + M`):** Lists every `[[...]]` marker across your entire project with a filter box. **Double-click** any row to jump straight to that file and line.
-
-## 2. GM Secret Blocks (`[[GM: ...]]` / `[[SECRET: ...]]`)
-- Highlighted purple in the editor for hidden traps, DCs, NPC motives, or twists.
-- Tick **Player Handout** in Export Studio (`Ctrl + E`) to strip all `[[GM: ...]]` and `[[SECRET: ...]]` blocks cleanly while keeping player-facing text.
-
-## 3. Branching Narrative Choices (`[[CHOICE: ...]]`)
-- Mark interactive fiction or game dialogue branches with `[[CHOICE: Option text]]` (highlighted teal).
-- Counted live in the bottom bar alongside dialogue cues (`CHARACTER: Line`) in **Comic / Game Narrative Mode**.
-
-## 4. Clickable `[[Wiki-Links]]`
-- Write `[[Character Name]]`, `[[Tavern]]`, or `[[Chapter Title]]` to link files and notes.
-- **Ctrl + Click** any `[[Wiki-Link]]` to open the matching document, note, or image side-by-side in **Split View (`Ctrl + \\\\`)**.
-
-## 5. `#Tags` & Backlinks
-- Drop `#tag` labels anywhere in your drafts or notes (e.g. `#subplot-a`, `#revise`, `#lore`).
-- Open **Write → Backlinks & #Tags...** to see every document linking back to the current file and browse all `#tags` across the project.
-- Open **Continuity & Research Lookup (`Ctrl + Shift + L`)** to search names, dates, `#tags`, and phrases across both drafts and notes.
-
-## 6. Read-Aloud / Blockquote Callouts
-- Start any line with `> ` to render it as a warm-tinted callout block in the editor and a boxed cream callout in PDF/Print exports.
-"""
-
-        spotify_note = (
-            "\n- **Spotify Mini-Player (Personal only):** Compact MPRIS2 controller in the bottom bar (auto-hides when Spotify is closed; toggle under **View → Panels & Layout**)."
-            if not IS_PUBLIC else ""
-        )
-        editor_md = f"""# Editor, Panels & Tools
-
-## 1. Formatting Bar, Auto-Lists & `Aa Styles`
-- **Block styles & alignment:** Switch lines between **Title (`H1`)**, **Subtitle (`H2`)**, **Heading 3 (`H3`)**, and **Body**, align **Left / Center / Right / Justify**, and use live inline formatting (`**bold**`, `*italic*`, `~~strikethrough~~`, `` `code` ``), numbered lists, and scene breaks.
-- **Customizable & Minimizable Format Bar:** Toggle individual buttons or turn on **Minimize Format Bar (Hover to Reveal)** inside **Preferences → Format Bar**.
-- **Auto-Continuing Lists:** Pressing `Enter` on a bullet (`- `, `* `, `+ `), checkbox (`- [ ] `), or numbered list (`1. `) inserts the next item automatically; press `Enter` on an empty item (or delete the bullet) to exit, or use `Shift + Enter` for a plain newline.
-- **`Aa Styles` dialog:** Customize font families, sizes, bold/italic, Style Presets, **line spacing (`1.0–2.0`)**, maximum page width, and **Paragraph Gap vs. First-Line Indent**.
-
-## 2. Banner Controls, Views & Writing Comfort
-- **Clickable Stage Pill:** Click the status badge in the banner to move the current document through your mode's stages.
-- **Document Outline tab:** Live clickable list of `#` / `##` / `###` headings and footnotes inside long documents.
-- **Corkboard & Reading / Preview Mode (`Ctrl + Shift + V`):** Switch narrative projects to index-card synopses, or toggle rendered Markdown reading mode (becomes **Browse Wiki** in Wiki Mode with Back/Forward/Home, clickable `[[Wiki-Links]]`, `#tags`, and Backlinks).
-- **Search Across Project (`Ctrl + Shift + H`):** Fast full-text search with line snippets across both project documents and `.notes/world/`.
-- **Distraction-Free Tools:** **Focus Mode (`F11`)**, **Fullscreen (`Shift + F11`)**, **Typewriter Scrolling**, **Dim Inactive Paragraphs**, **Smart Punctuation** (`—`, `…`, curly quotes), and **Zoom (`Ctrl + =` / `Ctrl + -` / `Ctrl + 0`)**.
-- **Live Status Bar:** Shows word counts, live **`Selected: Xw`** count when highlighting text, daily goal bar, and a **`● Saved` / `● Unsaved`** indicator.{spotify_note}
-
-## 3. Customizable Panels, Tabs & Split View
-- **Collapse / Expand Arrows:** Hide either sidebar, the Notes drawer, or the bottom dock; large directional arrows remain along the edges to bring them back anytime.
-- **`View → Panels & Layout`:** Move **Chapters** (Left / Right / Companion Window), **Notes & Worldbuilding** (Left / Right / Bottom / Companion Window), **Story Timeline** (Bottom Dock / Pop-out Window / Companion Window — narrative modes only), **Swap Left & Right Panels**, or **Reset Default Layout**.
-- **Companion Window (2nd Screen):** Click `↗` on any panel header (or choose **Send All Panels to Companion Window**) to group any combination of Chapters, Notes, and Story Timeline together on a second monitor in **Side-by-Side** or **Tabbed** layout while keeping the main window pure writing. Click **Dock All Back** (or close the window) to restore them cleanly.
-- **Closeable & Expanding Notes Tabs:** Selectively close tabs and reopen via `+ Tabs` or **View → Panels & Layout → Restore All Notes Tabs**. The active tab stays fully readable while inactive tabs shrink gracefully when narrow.
-- **Split View (`Ctrl + \\\\`):** View any chapter, note, or zoomable image map (`.png`, `.jpg`, `.jpeg`, `.webp`, `.svg`) side-by-side.
-
-## 4. Nested Folders, Imports & Document Management
-- **Nested Folders & Worldbuilding Vault:** Create arbitrarily deep nested folders in both the main project tree and the **Worldbuilding → Folders** sub-tab (`.notes/world/`).
-- **Live Filter:** Type in the sidebar filter box to narrow chapters, nested paths, tags, or stages instantly.
-- **Drag-and-Drop & Move Up:** Drag files or entire folders to reorder or move them up/down the tree (or right-click **Move Up a Level** / **Move to Folder...**), preserving sidecar notes, snapshots, word caps, due dates, synopses, and Story Timeline references.
-- **Right-Click Context Menu:** **Rename / Move**, **Duplicate**, **Snapshots...** (diff & restore; Bulk Find & Replace snapshots automatically), **Ignore** from word goals, **Mark as Lecture Note** (University mode), and **Delete**.
-- **Multi-Format Import & Backups:** Import `.docx`, `.odt`, `.rtf`, `.html`, `.epub`, `.txt`, `.org`, `.rst`, `.tex`, and `.adoc` (or drop external files onto the sidebar, drop images into the editor, optionally split by headings), **Extract Text from PDF...**, **Export Project Backup (.zip)...**, and **Open Project Folder in File Manager**.
-
-## 5. Story Timeline (`Ctrl + Shift + T` — Story / Narrative Modes)
-- Available in **Novel**, **Campaign**, **Screenplay**, **Short Story**, and **Narrative** modes to track character locations across horizontal timepoints and assign **multiple chapters** to each timepoint.
-- **Direct Inline Editing:** Double-click column headers, character names, or empty cells, or right-click headers for Beat Notes / Move / Delete.
-
-## 6. Proofreading & Universal AI Review
-- **Live NZ English Spellcheck & Auto-Fixes:** Bundled `en_NZ` dictionary + custom dictionary, capitalization & contraction apostrophe auto-fixes (including context-aware `cant` → `can't`), and plural/possessive support for custom words.
-- **Spellcheck Walkthrough (`Shift + F7`) & Prose Check (`F7`):** Step through misspellings or run local tense, filter/crutch word, dialogue-tag, and academic contraction checks.
-- **AI Deep Review (`Ctrl + Shift + A`):** Auto-detects installed local CLIs (**Antigravity**, **Claude Code**, **Gemini CLI**, **OpenAI Codex**, **Ollama (Local)**, **llm CLI**) or offers a **Copy & Paste Prompt Builder** if none is installed.
-
-## 7. Goals, Updates, Export & Themes
-- **Goals & App-Wide Streaks (`Ctrl + G` / `Ctrl + H`):** Choose **Writing Days per Week (`1–7`)** to auto-calculate weekly targets & due-date pace, set a **Streak Day Minimum**, and track streaks across all projects in the 12-week heatmap.
-- **Auto-Check & In-App Updates:** Checks GitHub Releases on launch (toggleable in **Help** / **Preferences**) with formatted Markdown release notes and safe automatic swapping.
-- **Export & Print (`Ctrl + E`):** Export to `.pdf` (A5 paperback or A4 academic), `.docx`, `.odt`, `.epub`, or `.md`, plus **Print Preview**, **Print**, and **Write → Copy as Clean HTML**.
-- **Built-In Themes:** Switch anytime under **View → Theme** (`Catppuccin Mocha`, `Classic Paper`, `Warm Sepia`, `Nordic Slate`, `Solarized Light`).
-"""
-
-        pages = [
-            ("Overview & Shortcuts", overview_md),
-            ("Markers, [[Links]] & #Tags", markers_md),
-            ("Editor, Panels & Tools", editor_md),
-        ]
-        for m_id in MODE_ORDER:
-            lbl = MODES[m_id]["menu_label"].replace(" Mode", "")
-            pages.append((lbl, MODE_GUIDES.get(m_id, f"# {lbl}\n")))
-        return pages
-
-    def show_help_window(self):
-        dlg = QDialog(self)
-        dlg.setWindowTitle(f"{PROFILE['app_name']} — User Guide, Mode How-Tos & Shortcuts")
-        dlg.resize(860, 600)
-        lay = QVBoxLayout(dlg)
-        split = QSplitter(Qt.Horizontal)
-        nav = QListWidget()
-        nav.setMinimumWidth(220)
-        nav.setMaximumWidth(280)
-        guide = QTextEdit()
-        guide.setReadOnly(True)
-        guide.setFont(QFont("Sans", 11))
-
-        pages = self._build_help_pages()
-        active_row = 0
-        offset = 3  # Core reference pages before per-mode guides
-        for idx, m_id in enumerate(MODE_ORDER):
-            if m_id == self.app_mode:
-                active_row = offset + idx
-
-        for title, _md in pages:
-            nav.addItem(title)
-
-        def _show_page(row):
-            if 0 <= row < len(pages):
-                guide.setMarkdown(pages[row][1])
-
-        nav.currentRowChanged.connect(_show_page)
-        nav.setCurrentRow(active_row)
-        split.addWidget(nav)
-        split.addWidget(guide)
-        split.setSizes([240, 600])
-        lay.addWidget(split, 1)
-
-        btn = QPushButton("Close")
-        btn.setFixedWidth(100)
-        btn.clicked.connect(dlg.accept)
-        row = QHBoxLayout()
-        row.addStretch(1)
-        row.addWidget(btn)
-        lay.addLayout(row)
-        dlg.exec()
 
     def toggle_left_pane(self, checked):
         self._show_left_pane = bool(checked)
@@ -4972,6 +4448,18 @@ Use simple bracket and hash syntax directly in your prose. Everything stays plai
         self.current_full_path = full_p
         with open(full_p, "r", encoding="utf-8", errors="replace") as f:
             raw_content = f.read()
+        try:
+            self._current_file_mtime = os.stat(full_p).st_mtime_ns
+        except OSError:
+            self._current_file_mtime = None
+        if hasattr(self, "ext_change_bar"):
+            self.ext_change_bar.setVisible(False)
+        rel_norm = rel_p.replace("\\", "/")
+        if rel_norm in self._recent_opened_rels:
+            self._recent_opened_rels.remove(rel_norm)
+        self._recent_opened_rels.insert(0, rel_norm)
+        if len(self._recent_opened_rels) > 30:
+            self._recent_opened_rels = self._recent_opened_rels[:30]
         if is_encrypted_text(raw_content):
             pw = self._session_passphrases.get(rel_p)
             if not pw:
@@ -4991,6 +4479,7 @@ Use simple bracket and hash syntax directly in your prose. Everything stays plai
             self._session_passphrases[rel_p] = pw
         else:
             content = raw_content
+        self.editor.set_image_context(base_dir=os.path.dirname(full_p), root_folder=self.tracker.root_folder)
         self._loading = True
         self.editor.setPlainText(content)
         self._loading = False
@@ -5094,16 +4583,23 @@ Use simple bracket and hash syntax directly in your prose. Everything stays plai
         items = []
         if self.tracker:
             root = self.tracker.root_folder
+            recent_rank = {r: i for i, r in enumerate(self._recent_opened_rels)}
+            file_items = []
             for dp, dns, fns in os.walk(root):
                 dns[:] = sorted([d for d in dns if not d.startswith(".")])
                 for fn in sorted(fns):
                     if fn.lower().endswith(".md") and not fn.startswith(".") and fn != "worldbuilding_notes.md":
                         rel = os.path.relpath(os.path.join(dp, fn), root)
+                        rel_norm = rel.replace("\\", "/")
                         if self.app_mode == "uni":
                             kind = "Lecture" if self.tracker.is_lecture_note(rel) else "Assignment"
                         else:
                             kind = get_mode_cfg(self.app_mode)["palette_kind"]
-                        items.append((rel, kind, lambda r=rel: self._open_chapter_rel(r)))
+                        rank = recent_rank.get(rel_norm, 9999)
+                        file_items.append((rank, rel, kind, lambda r=rel: self._open_chapter_rel(r)))
+            file_items.sort(key=lambda x: (x[0], x[1].lower()))
+            for _rank, rel, kind, cb in file_items:
+                items.append((rel, kind, cb))
         labels = self._tab_label_map()
         items.append((labels["chapter_notes"], "Notes", lambda: (self.toggle_notes_pane(True), self._reopen_top_tab("chapter_notes"))))
         for key, _w in self._sub_tab_defs:
@@ -5130,10 +4626,13 @@ Use simple bracket and hash syntax directly in your prose. Everything stays plai
             ("Toggle Minimize Format Bar (Hover to Reveal)", "Command", lambda: self.set_format_bar_minimized(not self.format_bar_minimized)),
             ("Toggle Reading / Preview Mode", "Command", lambda: self.read_mode_act.trigger()),
             ("Toggle Corkboard / Synopsis Cards", "Command", lambda: self.corkboard_act.trigger()),
+            ("Toggle Continuous Multi-File View (Scrivenings)", "Command", lambda: self.continuous_act.trigger()),
+            ("Toggle Inline Image Previews", "Command", lambda: self.act_show_inline_images.trigger()),
             ("Insert Markdown Table...", "Command", self.insert_markdown_table),
             ("Insert Image File...", "Command", self.insert_local_image),
             ("Insert Footnote ([^1])", "Command", self.insert_footnote),
             ("Check for Updates...", "Command", self.check_for_updates_manual),
+            ("What's Changed (Release Notes)...", "Command", self.show_whats_changed_dialog),
             *(
                 [("Sardinia 1347 Interactive Story Map...", "Command", self.open_sardinia_map)]
                 if not IS_PUBLIC
@@ -5520,6 +5019,14 @@ Use simple bracket and hash syntax directly in your prose. Everything stays plai
             self.tracker.idle_timeout = self.idle_timeout_seconds
         self.backup_remote = vals["backup_remote"]
         self.backup_on_exit = vals["backup_on_exit"]
+        self.backup_per_project_subfolder = bool(vals["backup_per_project_subfolder"])
+        if self.tracker:
+            abs_root = os.path.abspath(self.tracker.root_folder)
+            proj_ov = vals["project_backup_remote"]
+            if proj_ov:
+                self.project_backup_remotes[abs_root] = proj_ov
+            else:
+                self.project_backup_remotes.pop(abs_root, None)
         self.panel_layout = dict(vals["panel_layout"])
         self._apply_enabled_modes(vals["enabled_modes"], save=False)
         self.shortcuts.update(vals["shortcuts"])
@@ -5544,6 +5051,8 @@ Use simple bracket and hash syntax directly in your prose. Everything stays plai
             "idle_timeout_seconds": self.idle_timeout_seconds,
             "backup_remote": self.backup_remote,
             "backup_on_exit": self.backup_on_exit,
+            "backup_per_project_subfolder": self.backup_per_project_subfolder,
+            "project_backup_remotes": self.project_backup_remotes,
             "panel_layout": self.panel_layout,
             "enabled_modes": self.enabled_modes,
             "show_timeline_dock": self._show_timeline_dock,
@@ -5575,6 +5084,20 @@ Use simple bracket and hash syntax directly in your prose. Everything stays plai
                     partial_stem = rel
         return exact_stem or partial_stem
 
+    def _on_wiki_breadcrumb_clicked(self, href):
+        if not href or not href.startswith("wikifolder:"):
+            return
+        from urllib.parse import unquote
+        folder = unquote(href[len("wikifolder:"):])
+        idx_rel = os.path.join(folder, "index.md")
+        if self.tracker and os.path.isfile(os.path.join(self.tracker.root_folder, idx_rel)):
+            self._navigate_wiki_page(idx_rel, push_history=True)
+            return
+        if hasattr(self, "tree_filter_edit"):
+            self.tree_filter_edit.setText(os.path.basename(folder))
+            self.toggle_left_pane(True)
+            self.show_toast(f"Filtered explorer to {folder}")
+
     def _update_wiki_nav_ui(self):
         if not hasattr(self, "wiki_nav_bar"):
             return
@@ -5585,19 +5108,162 @@ Use simple bracket and hash syntax directly in your prose. Everything stays plai
         self.wiki_back_btn.setEnabled(bool(self._wiki_nav_back))
         self.wiki_fwd_btn.setEnabled(bool(self._wiki_nav_fwd))
         if self.current_rel_path:
-            parts = self.current_rel_path.replace("\\", "/").split("/")
+            import html as _html
+            from urllib.parse import quote
+            norm = self.current_rel_path.replace("\\", "/")
+            parts = norm.split("/")
             parts[-1] = os.path.splitext(parts[-1])[0]
             crumb = " › ".join(parts)
             stage = self.tracker.get_status(self.current_rel_path) if self.tracker else ""
-            if stage:
-                crumb = f"{crumb}  [{stage}]"
-            self.wiki_breadcrumb_lbl.setText(crumb)
+            t = THEMES.get(self.current_theme, {})
+            acc = t.get("accent", "#89b4fa")
+            if len(parts) > 1:
+                parent_dir = os.path.dirname(norm)
+                prefix = _html.escape(" › ".join(parts[:-1]))
+                leaf = _html.escape(parts[-1])
+                stage_html = f"  [{_html.escape(stage)}]" if stage else ""
+                rich = (
+                    f"<a href='wikifolder:{quote(parent_dir)}' style='color:{acc}; text-decoration:none;'>"
+                    f"{prefix}</a> › {leaf}{stage_html}"
+                )
+                self.wiki_breadcrumb_lbl.setText(rich)
+            else:
+                self.wiki_breadcrumb_lbl.setText(f"{crumb}  [{stage}]" if stage else crumb)
             self.wiki_breadcrumb_lbl.setToolTip(self.current_rel_path)
         else:
             self.wiki_breadcrumb_lbl.setText("Select a page to browse")
             self.wiki_breadcrumb_lbl.setToolTip("")
 
-    def _navigate_wiki_page(self, rel_p, push_history=True):
+    def _open_first_visible_tree_item(self):
+        if not hasattr(self, "tree"):
+            return False
+        def _walk(item):
+            if item.isHidden():
+                return None
+            rel = item.data(0, Qt.UserRole)
+            if rel and item.childCount() == 0:
+                return rel
+            for i in range(item.childCount()):
+                hit = _walk(item.child(i))
+                if hit:
+                    return hit
+            return None
+        root = self.tree.invisibleRootItem()
+        for i in range(root.childCount()):
+            rel = _walk(root.child(i))
+            if rel:
+                if self.app_mode == "wiki" and self._read_mode:
+                    return self._navigate_wiki_page(rel, push_history=True)
+                self._open_chapter_rel(rel)
+                return True
+        return False
+
+    def _show_wiki_outline_menu(self):
+        menu = QMenu(self.wiki_outline_btn)
+        headings = []
+        raw_lines = self.editor.toPlainText().splitlines() if hasattr(self, "editor") else []
+        in_code = False
+        for line in raw_lines:
+            if line.strip().startswith("```"):
+                in_code = not in_code
+                continue
+            if in_code:
+                continue
+            style, _align, inner, _pre, _suf = parse_block(line)
+            if style in ("title", "subtitle", "heading3"):
+                lvl = 1 if style == "title" else (2 if style == "subtitle" else 3)
+                lbl = strip_inline_markers(inner).strip() or "(Untitled)"
+                headings.append((lvl, f"hd-{len(headings)}", lbl[:52]))
+        if not headings:
+            a = menu.addAction("(No headings in this page)")
+            a.setEnabled(False)
+        else:
+            for lvl, anchor, lbl in headings:
+                indent = "" if lvl == 1 else ("  " if lvl == 2 else "    ")
+                menu.addAction(f"{indent}{lbl}", lambda checked=False, an=anchor: self.preview_browser.scrollToAnchor(an))
+        menu.exec(self.wiki_outline_btn.mapToGlobal(self.wiki_outline_btn.rect().bottomLeft()))
+
+    def _get_wiki_vault_index(self, root):
+        """Return (known_pages_set, backlinks_by_target_lower) using mtime/size cache."""
+        known_pages = set()
+        backlinks_map = {}
+        if not root or not os.path.isdir(root):
+            return known_pages, backlinks_map
+        seen_paths = set()
+        wiki_link_re = re.compile(r"\[\[([^\[\]:\n]+)\]\]")
+        for dp, dns, fns in os.walk(root):
+            dns[:] = sorted([d for d in dns if not d.startswith(".")])
+            for fn in sorted(fns):
+                if not fn.lower().endswith(".md") or fn.startswith(".") or fn == "worldbuilding_notes.md":
+                    continue
+                fp = os.path.join(dp, fn)
+                seen_paths.add(fp)
+                rel = os.path.relpath(fp, root)
+                rel_norm = rel.replace("\\", "/").lower()
+                stem = os.path.splitext(fn)[0]
+                stem_low = stem.lower()
+                known_pages.add(rel_norm)
+                known_pages.add(rel_norm.removesuffix(".md"))
+                known_pages.add(stem_low)
+                try:
+                    st = os.stat(fp)
+                    sig = (st.st_mtime_ns, st.st_size)
+                except OSError:
+                    continue
+                cached = self._wiki_file_cache.get(fp)
+                if cached and cached[0] == sig:
+                    targets = cached[1]
+                else:
+                    try:
+                        with open(fp, "r", encoding="utf-8", errors="replace") as f:
+                            txt = f.read()
+                        targets = sorted({
+                            m.group(1).strip().replace("\\", "/").lower().removesuffix(".md").rsplit("/", 1)[-1]
+                            for m in wiki_link_re.finditer(txt)
+                            if m.group(1).strip()
+                        })
+                    except Exception:
+                        targets = []
+                    self._wiki_file_cache[fp] = (sig, targets)
+                for tgt in targets:
+                    backlinks_map.setdefault(tgt, []).append((rel, stem))
+        # Prune deleted files
+        stale = [p for p in self._wiki_file_cache if p not in seen_paths]
+        for p in stale:
+            self._wiki_file_cache.pop(p, None)
+        return known_pages, backlinks_map
+
+    def _on_preview_link_hovered(self, url):
+        sb = self.statusBar() if hasattr(self, "statusBar") else None
+        if sb is None:
+            return
+        raw = url.toString() if hasattr(url, "toString") else str(url or "")
+        if not raw:
+            sb.clearMessage()
+            return
+        from urllib.parse import unquote
+        if raw.startswith("togglechk:"):
+            sb.showMessage("Click to toggle checklist item", 3000)
+        elif raw.startswith("#fn-"):
+            fid = raw[len("#fn-"):]
+            m = re.search(r"^\[\^" + re.escape(fid) + r"\]:\s*(.+)$", self.editor.toPlainText(), re.MULTILINE)
+            if m:
+                sb.showMessage(f"Footnote [{fid}]: {m.group(1).strip()}", 5000)
+            else:
+                sb.showMessage(f"Jump to footnote [{fid}]", 3000)
+        elif raw.startswith("wikilink:"):
+            tgt = unquote(raw[len("wikilink:"):])
+            hit = self._resolve_wiki_page_rel(tgt) if self.tracker else None
+            if hit:
+                sb.showMessage(f"Open wiki page: {hit}", 3000)
+            else:
+                sb.showMessage(f"Click to create missing page: {tgt}", 3000)
+        elif raw.startswith("wikipage:"):
+            sb.showMessage(f"Open page: {unquote(raw[len('wikipage:'):])}", 3000)
+        elif raw.startswith("wikitag:"):
+            sb.showMessage(f"Browse tag: #{unquote(raw[len('wikitag:'):])}", 3000)
+
+    def _navigate_wiki_page(self, rel_p, push_history=True, restore_scroll=False):
         if not self.tracker or not rel_p:
             return False
         full_p = os.path.join(self.tracker.root_folder, rel_p)
@@ -5605,6 +5271,8 @@ Use simple bracket and hash syntax directly in your prose. Everything stays plai
             self.show_toast(f"Page not found: {rel_p}")
             return False
         prev_rel = self.current_rel_path
+        if prev_rel and hasattr(self, "preview_browser") and self._read_mode:
+            self._wiki_scroll_memory[prev_rel] = self.preview_browser.verticalScrollBar().value()
         if push_history and not self._wiki_nav_guard and prev_rel and prev_rel != rel_p:
             self._wiki_nav_back.append(prev_rel)
             if len(self._wiki_nav_back) > 50:
@@ -5618,7 +5286,10 @@ Use simple bracket and hash syntax directly in your prose. Everything stays plai
             else:
                 self._refresh_read_preview()
             if hasattr(self, "preview_browser"):
-                self.preview_browser.verticalScrollBar().setValue(0)
+                target_y = self._wiki_scroll_memory.get(rel_p, 0) if restore_scroll else 0
+                self.preview_browser.verticalScrollBar().setValue(target_y)
+                if restore_scroll and target_y > 0:
+                    QTimer.singleShot(0, lambda y=target_y: self.preview_browser.verticalScrollBar().setValue(y))
         finally:
             self._wiki_nav_guard = False
         self._update_wiki_nav_ui()
@@ -5630,7 +5301,7 @@ Use simple bracket and hash syntax directly in your prose. Everything stays plai
             if self.tracker and os.path.isfile(os.path.join(self.tracker.root_folder, prev_rel)):
                 if self.current_rel_path:
                     self._wiki_nav_fwd.append(self.current_rel_path)
-                self._navigate_wiki_page(prev_rel, push_history=False)
+                self._navigate_wiki_page(prev_rel, push_history=False, restore_scroll=True)
                 return
         self._update_wiki_nav_ui()
 
@@ -5640,7 +5311,7 @@ Use simple bracket and hash syntax directly in your prose. Everything stays plai
             if self.tracker and os.path.isfile(os.path.join(self.tracker.root_folder, nxt_rel)):
                 if self.current_rel_path:
                     self._wiki_nav_back.append(self.current_rel_path)
-                self._navigate_wiki_page(nxt_rel, push_history=False)
+                self._navigate_wiki_page(nxt_rel, push_history=False, restore_scroll=True)
                 return
         self._update_wiki_nav_ui()
 
@@ -5674,34 +5345,28 @@ Use simple bracket and hash syntax directly in your prose. Everything stays plai
         base_dir = os.path.dirname(self.current_full_path) if self.current_full_path else root
         raw_text = self.editor.toPlainText()
         t = THEMES[self.current_theme]
+        known_pages = None
+        backlinks_map = {}
+        if self.app_mode == "wiki" and self.tracker:
+            known_pages, backlinks_map = self._get_wiki_vault_index(root)
         html_doc = render_markdown_preview_html(
             raw_text,
             root_folder=base_dir or root,
             theme=t,
+            existing_pages=known_pages,
+            include_toc=(self.app_mode == "wiki"),
         )
         if self.app_mode == "wiki" and self.tracker and self.current_rel_path:
             import html as _html
             from urllib.parse import quote
             tags = sorted({m.group(1).lower() for m in re.finditer(r"(?:^|\s)#([A-Za-z][A-Za-z0-9_-]{1,32})", raw_text)})
             stem = os.path.splitext(os.path.basename(self.current_rel_path))[0]
-            pat = re.compile(r"\[\[\s*" + re.escape(stem) + r"\s*\]\]", re.IGNORECASE)
             cur_norm = self.current_rel_path.replace("\\", "/").lower()
-            backlinks = []
-            for dp, dns, fns in os.walk(root):
-                dns[:] = sorted([d for d in dns if not d.startswith(".")])
-                for fn in sorted(fns):
-                    if not fn.lower().endswith(".md") or fn.startswith(".") or fn == "worldbuilding_notes.md":
-                        continue
-                    fp = os.path.join(dp, fn)
-                    rel = os.path.relpath(fp, root)
-                    if rel.replace("\\", "/").lower() == cur_norm:
-                        continue
-                    try:
-                        with open(fp, "r", encoding="utf-8", errors="replace") as f:
-                            if pat.search(f.read()):
-                                backlinks.append((rel, os.path.splitext(fn)[0]))
-                    except Exception:
-                        pass
+            backlinks = [
+                (rel, lbl)
+                for rel, lbl in backlinks_map.get(stem.lower(), [])
+                if rel.replace("\\", "/").lower() != cur_norm
+            ]
             foot_parts = [
                 f"<hr style='border:none; border-top:1px solid {t['border']}; margin-top:24px;'/>",
                 f"<div style='font-size:0.9em; color:{t['muted']}; padding:6px 0;'>",
@@ -5770,6 +5435,28 @@ Use simple bracket and hash syntax directly in your prose. Everything stays plai
 
     def _on_preview_anchor_clicked(self, url):
         raw = url.toString()
+        if raw.startswith("togglechk:"):
+            try:
+                line_idx = int(raw[len("togglechk:"):])
+            except ValueError:
+                return
+            lines = self.editor.toPlainText().splitlines()
+            if 0 <= line_idx < len(lines):
+                ln = lines[line_idx]
+                m = re.match(r"^(\s*[-*+]\s+\[)( |x|X)(\]\s+.*)$", ln)
+                if m:
+                    new_mark = " " if m.group(2).lower() == "x" else "x"
+                    lines[line_idx] = f"{m.group(1)}{new_mark}{m.group(3)}"
+                    sb = self.preview_browser.verticalScrollBar()
+                    scroll_pos = sb.value()
+                    self._loading = True
+                    self.editor.setPlainText("\n".join(lines))
+                    self._loading = False
+                    self.is_dirty = True
+                    self.save_current_chapter()
+                    self._refresh_read_preview()
+                    sb.setValue(scroll_pos)
+            return
         if raw.startswith("wikipage:"):
             from urllib.parse import unquote
             rel = unquote(raw[len("wikipage:"):])
@@ -5794,6 +5481,8 @@ Use simple bracket and hash syntax directly in your prose. Everything stays plai
             QDesktopServices.openUrl(url)
 
     def toggle_corkboard_mode(self, checked):
+        if checked and getattr(self, "_continuous_mode", False):
+            self.toggle_continuous_mode(False)
         self._corkboard_mode = bool(checked)
         if hasattr(self, "corkboard_btn"):
             self.corkboard_btn.blockSignals(True)
@@ -5814,6 +5503,88 @@ Use simple bracket and hash syntax directly in your prose. Everything stays plai
     def _open_from_corkboard(self, rel_p):
         self.toggle_corkboard_mode(False)
         self._open_chapter_rel(rel_p)
+
+    def _sync_continuous_checks(self, enabled):
+        if hasattr(self, "continuous_btn"):
+            self.continuous_btn.blockSignals(True)
+            self.continuous_btn.setChecked(bool(enabled))
+            self.continuous_btn.blockSignals(False)
+        if hasattr(self, "continuous_act"):
+            self.continuous_act.blockSignals(True)
+            self.continuous_act.setChecked(bool(enabled))
+            self.continuous_act.blockSignals(False)
+
+    def toggle_continuous_mode(self, checked, folder=None):
+        want_on = bool(checked)
+        if want_on and self._corkboard_mode:
+            self.toggle_corkboard_mode(False)
+        if want_on and self.tracker:
+            self.save_current_chapter()
+            self.save_chapter_note()
+            self._continuous_mode = True
+            self._sync_continuous_checks(True)
+            init_folder = folder
+            if init_folder is None:
+                init_folder = os.path.dirname(self.current_rel_path).replace("\\", "/") if self.current_rel_path else ""
+                if init_folder == ".":
+                    init_folder = ""
+            ed_font = self.editor.font() if hasattr(self, "editor") else None
+            self.continuous_widget.load_project(
+                self.tracker,
+                theme=THEMES[self.current_theme],
+                app_mode=self.app_mode,
+                folder=init_folder,
+                editor_font=ed_font,
+                spellcheck_enabled=bool(getattr(self, "spellcheck_enabled", True)),
+                session_passphrases=self._session_passphrases,
+                inline_images_enabled=self.show_inline_images,
+            )
+            self.center_stack.setCurrentWidget(self.continuous_widget)
+            if self.current_rel_path:
+                target = self.current_rel_path
+                QTimer.singleShot(0, lambda rp=target: self._continuous_mode and self.continuous_widget.scroll_to_rel(rp))
+        else:
+            prev_rel = self.current_rel_path
+            if getattr(self, "_continuous_mode", False) and hasattr(self, "continuous_widget"):
+                self.continuous_widget.save_all()
+            self._continuous_mode = False
+            self._sync_continuous_checks(False)
+            self.center_stack.setCurrentWidget(self.editor_splitter)
+            if prev_rel and self.tracker:
+                self.save_chapter_note()
+                # Clear current_rel_path so _open_chapter_rel won't overwrite fresh disk edits with stale single-editor text
+                self.current_rel_path = None
+                self.current_full_path = None
+                self._open_chapter_rel(prev_rel)
+
+    def _open_solo_from_continuous(self, rel_p):
+        if getattr(self, "_continuous_mode", False) and hasattr(self, "continuous_widget"):
+            self.continuous_widget.save_all()
+        self.save_chapter_note()
+        self._continuous_mode = False
+        self._sync_continuous_checks(False)
+        self.center_stack.setCurrentWidget(self.editor_splitter)
+        self.current_rel_path = None
+        self.current_full_path = None
+        self._open_chapter_rel(rel_p)
+
+    def _on_continuous_section_focused(self, rel_p):
+        if not self.tracker or not rel_p:
+            return
+        if rel_p != self.current_rel_path:
+            self.save_chapter_note()
+            self.current_rel_path = rel_p
+            self.current_full_path = os.path.join(self.tracker.root_folder, rel_p)
+            self._load_chapter_note()
+            if self.app_mode == "uni":
+                self._load_uni_assignment_notes()
+            self.update_banner()
+            self.refresh_bottom_bar()
+
+    def _on_continuous_section_saved(self, rel_p, wc):
+        self.last_saved_str = datetime.datetime.now().strftime("%H:%M:%S")
+        self._update_tree_row_words(rel_p, wc)
+        self.refresh_bottom_bar()
 
     def _refresh_doc_outline(self):
         if not hasattr(self, "outline_list"):
@@ -5947,6 +5718,9 @@ Use simple bracket and hash syntax directly in your prose. Everything stays plai
             msg.setIconPixmap(pm)
         msg.exec()
 
+    def show_whats_changed_dialog(self):
+        WhatsChangedDialog(self, self.build_info.get("version", "0.0.0")).exec()
+
 
     def _on_fmt_min_btn_clicked(self):
         if self.format_bar_minimized:
@@ -5991,6 +5765,14 @@ Use simple bracket and hash syntax directly in your prose. Everything stays plai
                         if docs:
                             self._handle_external_tree_drop(docs, self._selected_tree_folder())
                     event.acceptProposedAction()
+                    return True
+        if hasattr(self, "preview_browser") and obj in (self.preview_browser, self.preview_browser.viewport()) and event.type() == QEvent.MouseButtonRelease:
+            if self.app_mode == "wiki" and self._read_mode:
+                if event.button() == Qt.BackButton:
+                    self._wiki_go_back()
+                    return True
+                if event.button() == Qt.ForwardButton:
+                    self._wiki_go_forward()
                     return True
         if hasattr(self, "editor") and obj is self.editor.viewport() and event.type() == QEvent.MouseButtonRelease:
             if (event.modifiers() & Qt.ControlModifier) and event.button() == Qt.LeftButton:
@@ -6038,8 +5820,21 @@ Use simple bracket and hash syntax directly in your prose. Everything stays plai
                         return True
                 if self.smart_punctuation and txt in ("-", ".", '"', "'") and apply_smart_punctuation(self.editor, txt):
                     return True
-        if event.type() == QEvent.KeyPress and event.key() == Qt.Key_Escape:
-            if getattr(self, "find_bar", None) and self.find_bar.isVisible() and obj in (self.doc_find_edit, self.doc_repl_edit):
+        if event.type() == QEvent.KeyPress and getattr(self, "find_bar", None) and self.find_bar.isVisible():
+            if obj is self.doc_find_edit:
+                if event.key() in (Qt.Key_Return, Qt.Key_Enter):
+                    self.find_in_doc(forward=not bool(event.modifiers() & Qt.ShiftModifier))
+                    return True
+                if event.key() == Qt.Key_Down:
+                    self.find_in_doc(forward=True)
+                    return True
+                if event.key() == Qt.Key_Up:
+                    self.find_in_doc(forward=False)
+                    return True
+            if event.key() == Qt.Key_F3:
+                self.find_in_doc(forward=not bool(event.modifiers() & Qt.ShiftModifier))
+                return True
+            if event.key() == Qt.Key_Escape and obj in (self.doc_find_edit, self.doc_repl_edit):
                 self.close_find_bar()
                 return True
         if event.type() in (QEvent.ShortcutOverride, QEvent.KeyPress):
@@ -6090,6 +5885,8 @@ Use simple bracket and hash syntax directly in your prose. Everything stays plai
             self.fullscreen_act.blockSignals(True)
             self.fullscreen_act.setChecked(self.isFullScreen())
             self.fullscreen_act.blockSignals(False)
+        elif event.type() == QEvent.ActivationChange and self.isActiveWindow():
+            self._check_external_file_change(before_save=False)
 
     def _save_window_state(self):
         if self.isFullScreen():
@@ -6107,6 +5904,14 @@ Use simple bracket and hash syntax directly in your prose. Everything stays plai
             "window_size": sz,
             "splitter_ratios": self._saved_splitter_ratios,
             "v_splitter_ratio": self._saved_v_ratio,
+            "panel_layout": self.panel_layout,
+            "show_timeline_dock": self._show_timeline_dock,
+            "show_left_pane": self._show_left_pane,
+            "show_notes_pane": (
+                self._read_mode_saved_notes_visible
+                if self._read_mode_saved_notes_visible is not None
+                else self._show_notes_pane
+            ),
         })
 
     def toggle_spotify_bar(self, checked=None):
@@ -6159,8 +5964,9 @@ Use simple bracket and hash syntax directly in your prose. Everything stays plai
 
     def open_chapter_balance_dialog(self):
         if not self.tracker:
+            QMessageBox.information(self, "Chapter Length Balance", "Open a project folder first.")
             return
-        theme = THEMES.get(self.current_theme_name, {})
+        theme = THEMES.get(self.current_theme, {})
         dlg = ChapterBalanceDialog(
             self, self.tracker.root_folder, tracker=self.tracker, theme=theme,
             on_open_rel=lambda rp: self._open_chapter_rel(rp),
@@ -6181,7 +5987,7 @@ Use simple bracket and hash syntax directly in your prose. Everything stays plai
         if not self.tracker or not self.current_rel_path:
             QMessageBox.information(self, "Local Link Map", "Open a document first to view its link map.")
             return
-        theme = THEMES.get(self.current_theme_name, {})
+        theme = THEMES.get(self.current_theme, {})
         dlg = LocalLinkMapDialog(
             self, self.tracker.root_folder, self.current_rel_path, theme=theme,
             on_open_rel=lambda rp: self._open_chapter_rel(rp),
@@ -6281,14 +6087,17 @@ Use simple bracket and hash syntax directly in your prose. Everything stays plai
         self._persist_workspace_tabs()
         if self.tracker:
             self.tracker.flush_time()
-            if self.backup_on_exit and self.backup_remote and shutil.which("rclone"):
+            exit_target = self._effective_backup_remote()
+            if self.backup_on_exit and exit_target and shutil.which("rclone"):
                 try:
                     subprocess.run([
-                        "rclone", "copy", "--update", self.tracker.root_folder, self.backup_remote,
+                        "rclone", "copy", "--update", self.tracker.root_folder, exit_target,
                         *RCLONE_FILTER_ARGS,
                     ], capture_output=True, timeout=15)
                 except Exception:
                     pass
+        if self._reconnect_worker is not None and self._reconnect_worker.isRunning():
+            self._reconnect_worker.wait(500)
         if self._companion_win is not None:
             self._companion_win._closing_for_app_exit = True
             self._save_companion_geometry()
@@ -6302,11 +6111,17 @@ Use simple bracket and hash syntax directly in your prose. Everything stays plai
 if __name__ == "__main__":
     if "--smoke-test" in sys.argv[1:]:
         import checker as _checker
+        import continuous_view as _continuous_view
         import corkboard_view as _corkboard_view
         import dialogs as _dialogs
         import editor_helpers as _editor_helpers
         import exporter as _exporter
         import feature_pack as _feature_pack
+        import flowchart_svg as _flowchart_svg
+        import help_guide as _help_guide
+        import inline_images as _inline_images
+        import panel_layout as _panel_layout
+        import workspace_tabs as _workspace_tabs
         import modes as _modes
         import project_tree as _project_tree
         import updater as _updater

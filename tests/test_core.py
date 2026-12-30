@@ -425,4 +425,184 @@ class TestExporterAndTools(unittest.TestCase):
                 tl_ux.close()
                 self.assertEqual(timeline_view.load_story_timeline(td_ux).get("col_width"), 145)
 
+    def test_backup_helpers_auth_detection_and_per_project_targets(self):
+        from backup import extract_rclone_remote_name, is_rclone_auth_error, resolve_project_backup_target
+
+        self.assertEqual(extract_rclone_remote_name("gdrive:Quire/Backup"), "gdrive:")
+        self.assertEqual(extract_rclone_remote_name("  onedrive:Notes  "), "onedrive:")
+        self.assertEqual(extract_rclone_remote_name("/tmp/local"), "")
+        self.assertEqual(extract_rclone_remote_name(":bad"), "")
+
+        exact_err = (
+            '2026/12/28 14:50:00 CRITICAL: Failed to create file system for "gdrive:Scriptorium/Chapters": '
+            'couldn\'t fetch token: invalid_grant: maybe token expired? - try refreshing with "rclone config reconnect gdrive:"'
+        )
+        self.assertTrue(is_rclone_auth_error(exact_err))
+        self.assertTrue(is_rclone_auth_error("oauth2: cannot fetch token: 400 Bad Request"))
+        self.assertFalse(is_rclone_auth_error("network timeout contacting server"))
+
+        # Per-project subfolder resolution, no double-nesting, flat mode, and override
+        self.assertEqual(
+            resolve_project_backup_target("gdrive:Quire/Backup", "/home/u/MyNovel", per_project_subfolder=True),
+            "gdrive:Quire/Backup/MyNovel",
+        )
+        self.assertEqual(
+            resolve_project_backup_target("gdrive:", "/home/u/UniWork", per_project_subfolder=True),
+            "gdrive:UniWork",
+        )
+        self.assertEqual(
+            resolve_project_backup_target("gdrive:Quire/MyNovel/", "/home/u/MyNovel", per_project_subfolder=True),
+            "gdrive:Quire/MyNovel",
+        )
+        self.assertEqual(
+            resolve_project_backup_target("gdrive:Quire/Backup", "/home/u/MyNovel", per_project_subfolder=False),
+            "gdrive:Quire/Backup",
+        )
+        self.assertEqual(
+            resolve_project_backup_target(
+                "gdrive:Quire/Backup", "/home/u/MyNovel",
+                per_project_subfolder=True, override_remote="gdrive:Custom/Uni",
+            ),
+            "gdrive:Custom/Uni",
+        )
+
+    def test_mermaid_flowchart_svg_rendering_in_preview(self):
+        import base64
+        import re
+        from formatting import render_markdown_preview_html
+
+        md = (
+            "# Wiki Process\n\n"
+            "```mermaid\n"
+            "flowchart TD\n"
+            "    subgraph Review\n"
+            "        A([Draft]) --> B{Valid?}\n"
+            "        B -->|Yes| C[Publish]\n"
+            "        B -->|No| A\n"
+            "    end\n"
+            "```\n\n"
+            "```mermaid\n"
+            "flowchart LR\n"
+            "    Start(Begin) --> Mid[Process] --> End([Done])\n"
+            "```\n\n"
+            "```mermaid\n"
+            "sequenceDiagram\n"
+            "    Alice->>Bob: Hi\n"
+            "```\n\n"
+            "```python\n"
+            "print('hello')\n"
+            "```\n"
+        )
+        html_out = render_markdown_preview_html(md, theme={})
+        imgs = re.findall(r"<img src='data:image/svg\+xml;base64,([^']+)'", html_out)
+        self.assertEqual(len(imgs), 2)
+
+        svg_td = base64.b64decode(imgs[0]).decode("utf-8")
+        for needle in ("Review", "Draft", "Valid?", "Yes", "Publish", "No", "<polygon"):
+            self.assertIn(needle, svg_td)
+        self.assertNotIn("<marker", svg_td)
+
+        svg_lr = base64.b64decode(imgs[1]).decode("utf-8")
+        for needle in ("Begin", "Process", "Done", "<polygon"):
+            self.assertIn(needle, svg_lr)
+
+        # Unsupported Mermaid diagrams and normal code blocks stay as <pre>
+        self.assertIn("sequenceDiagram", html_out)
+        self.assertIn("print(&#x27;hello&#x27;)", html_out)
+        self.assertEqual(html_out.count("<pre "), 2)
+
+    def test_preview_toc_callouts_missing_wikilinks_and_clickable_checkboxes(self):
+        from formatting import render_markdown_preview_html
+
+        md = (
+            "# Guide Home\n"
+            "> [!NOTE] Overview\n"
+            "> Helpful note body.\n\n"
+            "> [!WARNING]\n"
+            "> Double check citations.\n\n"
+            "## Section One\n"
+            "See [[Existing]] and [[Missing Page]].\n"
+            "- [ ] Unchecked item\n"
+            "- [x] Checked item\n\n"
+            "### Detail Sub\n"
+            "More text.\n"
+        )
+        html_out = render_markdown_preview_html(
+            md,
+            theme={},
+            existing_pages={"existing"},
+            include_toc=True,
+        )
+        # Auto-TOC with 3 headings & anchors
+        self.assertIn("On This Page", html_out)
+        for anchor in ("hd-0", "hd-1", "hd-2"):
+            self.assertIn(f"name='{anchor}'", html_out)
+            self.assertIn(f"href='#{anchor}'", html_out)
+        # Callout boxes
+        self.assertIn("Overview", html_out)
+        self.assertIn("Helpful note body.", html_out)
+        self.assertIn("Warning", html_out)
+        self.assertIn("Double check citations.", html_out)
+        # Existing vs missing wikilink styling
+        self.assertIn("href='wikilink:Existing'", html_out)
+        self.assertNotIn("Existing<sup>+</sup>", html_out)
+        self.assertIn("Missing Page<sup>+</sup>", html_out)
+        # Clickable checkboxes referencing 0-based source line indices
+        self.assertIn("href='togglechk:9'", html_out)
+        self.assertIn("href='togglechk:10'", html_out)
+
+    def test_spellchecker_skips_fenced_code_image_paths_and_urls(self):
+        from checker import find_misspelled_words
+
+        fence = chr(96) * 3
+        sample = (
+            "This line has a teh misspeld word.\n"
+            "![Harbour sketch](images/harbour_sketch.png)\n"
+            "See [Docs](https://example.invalid/foo_bar.html) and https://example.invalid/bazqux\n"
+            f"{fence}mermaid\n"
+            "flowchart TD\n"
+            "    xyzabc[qwrtyuiop] --> asdfghjk\n"
+            f"{fence}\n"
+            f"{fence}python\n"
+            "def frobnicator():\n"
+            "    return zzzxxyy\n"
+            f"{fence}\n"
+        )
+        hits = find_misspelled_words(sample)
+        flagged = {raw.lower() for _blk, _col, _ln, raw, _line in hits}
+        self.assertIn("teh", flagged)
+        self.assertIn("misspeld", flagged)
+        for skip_tok in ("png", "harbour_sketch", "bazqux", "xyzabc", "qwrtyuiop", "asdfghjk", "frobnicator", "zzzxxyy"):
+            self.assertNotIn(skip_tok, flagged)
+
+    def test_fuzzy_match_and_export_mermaid_preprocessing(self):
+        from dialogs import fuzzy_match_score
+        from exporter import _build_print_document, _replace_mermaid_blocks_with_pngs
+
+        # Ranking: prefix > substring > ordered subsequence > non-match
+        self.assertGreater(fuzzy_match_score("alch", "Alchemy.md"), fuzzy_match_score("alch", "Lore/Alchemy.md"))
+        self.assertGreater(fuzzy_match_score("alch", "Lore/Alchemy.md"), fuzzy_match_score("alch", "a_l_c_h.md"))
+        self.assertEqual(fuzzy_match_score("zzz", "Lore/Alchemy.md"), 0)
+
+        fence = chr(96) * 3
+        md = (
+            "# Export Test\n\n"
+            "> [!NOTE] Export Callout\n"
+            "> Styled callout body.\n\n"
+            f"{fence}mermaid\n"
+            "flowchart LR\n"
+            "    A([Start]) --> B[End]\n"
+            f"{fence}\n"
+        )
+        # PDF/print document embeds image + callout text without crashing
+        doc = _build_print_document(md, academic_style=False)
+        self.assertIn("Export Callout", doc.toPlainText())
+        self.assertIn("\ufffc", doc.toPlainText())
+
+        # Pandoc preprocessor replaces mermaid block with PNG file link
+        with tempfile.TemporaryDirectory() as td:
+            out_md = _replace_mermaid_blocks_with_pngs(md, td)
+            self.assertIn("![Flowchart 1](", out_md)
+            self.assertTrue(os.path.isfile(os.path.join(td, "flowchart_1.png")))
+
 

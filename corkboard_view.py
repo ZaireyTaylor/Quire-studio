@@ -8,6 +8,7 @@ from PySide6.QtWidgets import (
 )
 
 from formatting import strip_inline_markers
+from modes import get_mode_cfg
 from tracker import count_words
 
 
@@ -27,11 +28,13 @@ def _first_preview_line(full_path):
 class CorkboardWidget(QWidget):
     """Bird's-eye index-card corkboard showing synopsis, stage, folder, and word count."""
 
-    def __init__(self, parent=None, on_open_file=None, on_close=None):
+    def __init__(self, parent=None, on_open_file=None, on_close=None, on_order_changed=None, on_create_first=None):
         super().__init__(parent)
         self.setMinimumWidth(0)
         self._on_open_file = on_open_file
         self._on_close = on_close
+        self._on_order_changed = on_order_changed
+        self._on_create_first = on_create_first
         self._tracker = None
         self._root_folder = None
         self._theme = None
@@ -52,6 +55,12 @@ class CorkboardWidget(QWidget):
         self.folder_cb.addItem("All Folders", "")
         self.folder_cb.currentIndexChanged.connect(self._render_cards)
         bar.addWidget(self.folder_cb)
+
+        self.stage_cb = QComboBox()
+        self.stage_cb.setMinimumWidth(0)
+        self.stage_cb.addItem("All Stages", "")
+        self.stage_cb.currentIndexChanged.connect(self._render_cards)
+        bar.addWidget(self.stage_cb)
 
         self.search_edit = QLineEdit()
         self.search_edit.setPlaceholderText("Filter cards...")
@@ -138,6 +147,17 @@ class CorkboardWidget(QWidget):
         if idx != -1:
             self.folder_cb.setCurrentIndex(idx)
         self.folder_cb.blockSignals(False)
+
+        prev_stage = self.stage_cb.currentData()
+        self.stage_cb.blockSignals(True)
+        self.stage_cb.clear()
+        self.stage_cb.addItem("All Stages", "")
+        for st in get_mode_cfg(self._app_mode).get("stages", []):
+            self.stage_cb.addItem(st, st)
+        s_idx = self.stage_cb.findData(prev_stage)
+        if s_idx != -1:
+            self.stage_cb.setCurrentIndex(s_idx)
+        self.stage_cb.blockSignals(False)
         self._render_cards()
 
     def _clear_grid(self):
@@ -155,13 +175,33 @@ class CorkboardWidget(QWidget):
             return 2
         return 1
 
+    def move_card(self, rel_p, delta):
+        order = [c["rel_path"] for c in self._cards]
+        if rel_p not in order:
+            return False
+        idx = order.index(rel_p)
+        target = idx + int(delta)
+        if target < 0 or target >= len(order):
+            return False
+        order[idx], order[target] = order[target], order[idx]
+        self._cards[idx], self._cards[target] = self._cards[target], self._cards[idx]
+        if self._tracker:
+            self._tracker.set_chapter_order(order)
+        if self._on_order_changed is not None:
+            self._on_order_changed()
+        self._render_cards()
+        return True
+
     def _render_cards(self):
         self._clear_grid()
         folder_filter = self.folder_cb.currentData() or ""
+        stage_filter = self.stage_cb.currentData() or ""
         q = self.search_edit.text().strip().lower()
         shown = []
         for c in self._cards:
             if folder_filter and c["folder"] != folder_filter and not c["folder"].startswith(folder_filter + os.sep):
+                continue
+            if stage_filter and c["stage"] != stage_filter:
                 continue
             if q:
                 hay = f"{c['title']} {c['folder']} {c['stage']} {c['synopsis']} {c['placeholder']}".lower()
@@ -170,9 +210,19 @@ class CorkboardWidget(QWidget):
             shown.append(c)
 
         if not shown:
-            empty = QLabel("No matching documents to display.")
+            empty_wrap = QWidget()
+            el = QVBoxLayout(empty_wrap)
+            el.setAlignment(Qt.AlignCenter)
+            msg = "No documents in this project yet." if not self._cards else "No matching documents to display."
+            empty = QLabel(msg)
             empty.setAlignment(Qt.AlignCenter)
-            self._grid_lay.addWidget(empty, 0, 0)
+            el.addWidget(empty)
+            if not self._cards and self._on_create_first is not None:
+                create_btn = QPushButton("+ Create First Document")
+                create_btn.setMaximumWidth(210)
+                create_btn.clicked.connect(self._on_create_first)
+                el.addWidget(create_btn, 0, Qt.AlignHCenter)
+            self._grid_lay.addWidget(empty_wrap, 0, 0)
             return
 
         t = self._theme or {}
@@ -203,9 +253,21 @@ class CorkboardWidget(QWidget):
             ttl.setWordWrap(False)
             ttl.setFont(QFont("Sans", 10))
             hdr.addWidget(ttl, 1)
+            rel_p = info["rel_path"]
+            left_mv = QPushButton("◀")
+            left_mv.setFixedWidth(22)
+            left_mv.setStyleSheet("padding: 0px;")
+            left_mv.setToolTip("Move card earlier")
+            left_mv.clicked.connect(lambda checked=False, r=rel_p: self.move_card(r, -1))
+            right_mv = QPushButton("▶")
+            right_mv.setFixedWidth(22)
+            right_mv.setStyleSheet("padding: 0px;")
+            right_mv.setToolTip("Move card later")
+            right_mv.clicked.connect(lambda checked=False, r=rel_p: self.move_card(r, 1))
+            hdr.addWidget(left_mv)
+            hdr.addWidget(right_mv)
             open_btn = QPushButton("Open")
             open_btn.setMaximumWidth(56)
-            rel_p = info["rel_path"]
             open_btn.clicked.connect(lambda checked=False, r=rel_p: self._on_open_file(r) if self._on_open_file else None)
             hdr.addWidget(open_btn)
             cl.addLayout(hdr)

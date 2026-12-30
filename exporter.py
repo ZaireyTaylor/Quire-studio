@@ -93,6 +93,83 @@ def _configure_printer(printer, page_size_name="A5 (Paperback)", academic_style=
     v_margin = 25.4 if academic_style else 20.0
     printer.setPageMargins(QMarginsF(m, v_margin, m, v_margin), QPageLayout.Millimeter)
 
+_LIGHT_PRINT_THEME = {
+    "bg_editor": "#ffffff",
+    "bg_panel": "#f4f6fa",
+    "text": "#1e293b",
+    "accent": "#2563eb",
+    "border": "#cbd5e1",
+    "muted": "#64748b",
+}
+
+_PRINT_CALLOUT_COLORS = {
+    "NOTE": ("#2563eb", "#eff6ff"),
+    "TIP": ("#16a34a", "#f0fdf4"),
+    "IMPORTANT": ("#7c3aed", "#f5f3ff"),
+    "WARNING": ("#d97706", "#fffbeb"),
+    "CAUTION": ("#dc2626", "#fef2f2"),
+}
+
+
+def _render_mermaid_to_qimage(raw_code, max_width=560):
+    try:
+        from PySide6.QtGui import QPixmap
+        from flowchart_svg import render_mermaid_flowchart_svg
+        svg = render_mermaid_flowchart_svg(raw_code, theme=_LIGHT_PRINT_THEME, max_width=max_width)
+        if not svg:
+            return None
+        pm = QPixmap()
+        if pm.loadFromData(svg.encode("utf-8"), "SVG") and not pm.isNull():
+            return pm.toImage()
+    except Exception:
+        pass
+    return None
+
+
+def _replace_mermaid_blocks_with_pngs(md_text, tmp_dir):
+    """Replace fenced mermaid/flowchart/graph blocks with local PNG image links for Pandoc."""
+    lines = (md_text or "").splitlines()
+    out = []
+    in_code = False
+    code_lang = ""
+    buf = []
+    counter = 0
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            if in_code:
+                raw_code = "\n".join(buf)
+                replaced = False
+                if code_lang in ("mermaid", "flowchart", "graph"):
+                    qimg = _render_mermaid_to_qimage(raw_code, max_width=640)
+                    if qimg is not None:
+                        counter += 1
+                        png_p = os.path.join(tmp_dir, f"flowchart_{counter}.png")
+                        if qimg.save(png_p, "PNG"):
+                            out.append(f"![Flowchart {counter}]({png_p})")
+                            replaced = True
+                if not replaced:
+                    out.append(f"```{code_lang}")
+                    out.extend(buf)
+                    out.append("```")
+                in_code = False
+                code_lang = ""
+                buf = []
+            else:
+                info = stripped[3:].strip()
+                code_lang = info.split()[0].lower() if info else ""
+                in_code = True
+            continue
+        if in_code:
+            buf.append(line)
+        else:
+            out.append(line)
+    if in_code and buf:
+        out.append(f"```{code_lang}")
+        out.extend(buf)
+    return "\n".join(out)
+
+
 def _build_print_document(md_text, academic_style=False, text_styles=None, book_paragraph_style="gap"):
     styles = text_styles or DEFAULT_TEXT_STYLES
     doc = QTextDocument()
@@ -128,7 +205,78 @@ def _build_print_document(md_text, academic_style=False, text_styles=None, book_
     for idx, section_md in enumerate(sections):
         lines = section_md.splitlines() or [""]
         prev_was_break = True
-        for l_idx, raw_line in enumerate(lines):
+        l_idx = 0
+        while l_idx < len(lines):
+            raw_line = lines[l_idx]
+            stripped_raw = raw_line.strip()
+            # Fenced Mermaid / flowchart blocks -> embed rendered SVG image
+            if stripped_raw.startswith("```"):
+                info = stripped_raw[3:].strip()
+                lang = info.split()[0].lower() if info else ""
+                end_i = l_idx + 1
+                code_lines = []
+                while end_i < len(lines) and not lines[end_i].strip().startswith("```"):
+                    code_lines.append(lines[end_i])
+                    end_i += 1
+                if lang in ("mermaid", "flowchart", "graph"):
+                    qimg = _render_mermaid_to_qimage("\n".join(code_lines), max_width=540)
+                    if qimg is not None:
+                        bf = QTextBlockFormat()
+                        bf.setAlignment(Qt.AlignHCenter)
+                        bf.setTopMargin(8.0)
+                        bf.setBottomMargin(10.0)
+                        if idx > 0 and l_idx == 0:
+                            bf.setPageBreakPolicy(QTextFormat.PageBreak_AlwaysBefore)
+                        if first_block:
+                            cursor.setBlockFormat(bf)
+                            first_block = False
+                        else:
+                            cursor.insertBlock(bf)
+                        cursor.insertImage(qimg)
+                        prev_was_break = True
+                        l_idx = end_i + 1
+                        continue
+            # Callout blocks (> [!NOTE|TIP|IMPORTANT|WARNING|CAUTION])
+            co_m = re.match(r"^>\s*\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*(.*)$", stripped_raw, re.IGNORECASE)
+            if co_m:
+                kind = co_m.group(1).upper()
+                title_txt = co_m.group(2).strip() or kind.title()
+                fg_hex, bg_hex = _PRINT_CALLOUT_COLORS.get(kind, ("#2563eb", "#eff6ff"))
+                body_lines = []
+                end_i = l_idx + 1
+                while end_i < len(lines) and lines[end_i].strip().startswith(">"):
+                    body_lines.append(lines[end_i].strip()[1:].lstrip())
+                    end_i += 1
+                bf = QTextBlockFormat()
+                bf.setLeftMargin(18.0)
+                bf.setRightMargin(14.0)
+                bf.setTopMargin(8.0)
+                bf.setBottomMargin(8.0)
+                bf.setBackground(QColor(bg_hex))
+                if idx > 0 and l_idx == 0:
+                    bf.setPageBreakPolicy(QTextFormat.PageBreak_AlwaysBefore)
+                if first_block:
+                    cursor.setBlockFormat(bf)
+                    first_block = False
+                else:
+                    cursor.insertBlock(bf)
+                hdr_cf = QTextCharFormat()
+                hf = QFont(base_font)
+                hf.setBold(True)
+                hdr_cf.setFont(hf)
+                hdr_cf.setForeground(QColor(fg_hex))
+                cursor.setCharFormat(hdr_cf)
+                cursor.insertText(title_txt)
+                if body_lines:
+                    body_cf = QTextCharFormat()
+                    body_cf.setFont(base_font)
+                    body_cf.setForeground(QColor("#1e293b"))
+                    cursor.setCharFormat(body_cf)
+                    cursor.insertText("\n" + "\n".join(body_lines))
+                prev_was_break = True
+                l_idx = end_i
+                continue
+
             style, align, inner, pre_len, suf_len = parse_block(raw_line)
             has_align_tag = bool(pre_len and suf_len)
             is_scene = (not academic_style) and (raw_line.strip() in scene_breaks)
@@ -202,6 +350,7 @@ def _build_print_document(md_text, academic_style=False, text_styles=None, book_
                 line_doc.setDefaultFont(base_font)
                 line_doc.setMarkdown(raw_line)
                 cursor.insertFragment(QTextDocumentFragment(line_doc))
+            l_idx += 1
 
     return doc
 
@@ -247,35 +396,36 @@ def export_markdown_to_doc(
         with open(output_path, "w", encoding="utf-8") as f:
             f.write(clean_md)
         return
-    with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False, encoding="utf-8") as tmp:
-        tmp.write(clean_md)
-        tmp_path = tmp.name
     ref_path = None
-    try:
-        pandoc_bin = _pandoc_bin()
-        cmd = [pandoc_bin, tmp_path, "-o", output_path]
-        if low.endswith(".docx") or low.endswith(".odt"):
-            if reference_doc_path and os.path.isfile(reference_doc_path):
-                cmd.extend(["--reference-doc", reference_doc_path])
-            elif academic_style:
-                ext = ".docx" if low.endswith(".docx") else ".odt"
-                with tempfile.NamedTemporaryFile(suffix=ext, delete=False) as rtmp:
-                    ref_path = rtmp.name
-                if _build_academic_reference(pandoc_bin, ext, ref_path):
-                    cmd.extend(["--reference-doc", ref_path])
-        elif low.endswith(".epub"):
-            title = os.path.splitext(os.path.basename(output_path))[0]
-            cmd.extend(["--metadata", f"title={title}"])
-            if epub_cover_path and os.path.isfile(epub_cover_path):
-                cmd.extend(["--epub-cover-image", epub_cover_path])
-        res = subprocess.run(cmd, capture_output=True, text=True)
-        if res.returncode != 0:
-            raise RuntimeError(res.stderr or "Pandoc export failed")
-    finally:
-        if os.path.exists(tmp_path):
-            os.remove(tmp_path)
-        if ref_path and os.path.exists(ref_path):
-            os.remove(ref_path)
+    with tempfile.TemporaryDirectory() as media_tmp:
+        if "```" in clean_md:
+            clean_md = _replace_mermaid_blocks_with_pngs(clean_md, media_tmp)
+        tmp_path = os.path.join(media_tmp, "export_input.md")
+        with open(tmp_path, "w", encoding="utf-8") as tmp:
+            tmp.write(clean_md)
+        try:
+            pandoc_bin = _pandoc_bin()
+            cmd = [pandoc_bin, tmp_path, "-o", output_path]
+            if low.endswith(".docx") or low.endswith(".odt"):
+                if reference_doc_path and os.path.isfile(reference_doc_path):
+                    cmd.extend(["--reference-doc", reference_doc_path])
+                elif academic_style:
+                    ext = ".docx" if low.endswith(".docx") else ".odt"
+                    with tempfile.NamedTemporaryFile(suffix=ext, delete=False) as rtmp:
+                        ref_path = rtmp.name
+                    if _build_academic_reference(pandoc_bin, ext, ref_path):
+                        cmd.extend(["--reference-doc", ref_path])
+            elif low.endswith(".epub"):
+                title = os.path.splitext(os.path.basename(output_path))[0]
+                cmd.extend(["--metadata", f"title={title}"])
+                if epub_cover_path and os.path.isfile(epub_cover_path):
+                    cmd.extend(["--epub-cover-image", epub_cover_path])
+            res = subprocess.run(cmd, capture_output=True, text=True)
+            if res.returncode != 0:
+                raise RuntimeError(res.stderr or "Pandoc export failed")
+        finally:
+            if ref_path and os.path.exists(ref_path):
+                os.remove(ref_path)
 
 def _get_ignored(root_folder):
     log_p = os.path.join(root_folder, ".project_wordlog.json")

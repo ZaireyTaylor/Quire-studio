@@ -317,6 +317,17 @@ class ProjectTreeMixin:
 
 
     def on_tree_clicked(self, item, col):
+        if getattr(self, "_continuous_mode", False) and self.tracker and hasattr(self, "continuous_widget"):
+            rel_p = item.data(0, Qt.UserRole)
+            if rel_p:
+                if not self.continuous_widget.scroll_to_rel(rel_p):
+                    self.continuous_widget.set_folder(os.path.dirname(rel_p).replace("\\", "/"))
+                    self.continuous_widget.scroll_to_rel(rel_p)
+                return
+            folder_rel = item.data(0, FOLDER_ROLE)
+            if folder_rel is not None:
+                self.continuous_widget.set_folder(folder_rel)
+                return
         rel_p = item.data(0, Qt.UserRole)
         if not rel_p or not self.tracker:
             return

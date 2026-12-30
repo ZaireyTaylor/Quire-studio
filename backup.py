@@ -17,6 +17,84 @@ RCLONE_FILTER_ARGS = [
     "--filter", "- *",
 ]
 
+_RCLONE_AUTH_ERROR_MARKERS = (
+    "invalid_grant",
+    "token expired",
+    "token has been expired",
+    "rclone config reconnect",
+    "couldn't fetch token",
+    "oauth2: cannot fetch token",
+    "expired or revoked",
+)
+
+
+def extract_rclone_remote_name(remote_target):
+    """Return 'remote:' prefix from an rclone destination string, or ''."""
+    s = (remote_target or "").strip()
+    if ":" not in s:
+        return ""
+    head = s.split(":", 1)[0].strip()
+    return f"{head}:" if head else ""
+
+
+def is_rclone_auth_error(err_text):
+    """Return True when rclone stderr/output indicates an expired or revoked OAuth token."""
+    low = str(err_text or "").lower()
+    return any(marker in low for marker in _RCLONE_AUTH_ERROR_MARKERS)
+
+
+def resolve_project_backup_target(base_remote, project_folder, per_project_subfolder=True, override_remote=""):
+    """Resolve the effective rclone backup destination for a project folder."""
+    override = (override_remote or "").strip()
+    if override:
+        return override
+    base = (base_remote or "").strip()
+    if not base:
+        return ""
+    if not per_project_subfolder or not project_folder:
+        return base
+    folder_name = os.path.basename(os.path.abspath(project_folder)) or "Project"
+    trimmed = base.rstrip("/")
+    low_trim = trimmed.lower()
+    low_name = folder_name.lower()
+    if low_trim.endswith(f"/{low_name}") or low_trim.endswith(f":{low_name}"):
+        return trimmed
+    if trimmed.endswith(":"):
+        return f"{trimmed}{folder_name}"
+    return f"{trimmed}/{folder_name}"
+
+
+class RcloneReconnectWorker(QThread):
+    finished_ok = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, remote_target):
+        super().__init__()
+        self.remote_name = extract_rclone_remote_name(remote_target)
+
+    def run(self):
+        if not shutil.which("rclone"):
+            self.failed.emit("rclone is not installed.")
+            return
+        if not self.remote_name:
+            self.failed.emit("Enter a valid rclone remote first (for example: gdrive:Quire/Backup).")
+            return
+        try:
+            res = subprocess.run(
+                ["rclone", "config", "reconnect", self.remote_name, "--auto-confirm"],
+                input="y\ny\n",
+                capture_output=True,
+                text=True,
+                timeout=180,
+            )
+            if res.returncode == 0:
+                self.finished_ok.emit(self.remote_name)
+            else:
+                detail = (res.stderr or res.stdout or "").strip()
+                self.failed.emit(detail or f"Failed to reconnect {self.remote_name}")
+        except Exception as e:
+            self.failed.emit(str(e))
+
 def merge_dict_words(local_words, remote_words):
     """Merge custom dictionary words case-insensitively, preferring capitalized forms."""
     by_lower = {}
@@ -289,5 +367,37 @@ class CloudBackupWorker(QThread):
                 self.finished_ok.emit(msg)
             else:
                 self.failed.emit(res.stderr.strip() or "rclone returned an error")
+        except Exception as e:
+            self.failed.emit(str(e))
+
+
+class RcloneDryRunWorker(QThread):
+    finished_ok = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, local_folder, remote_target):
+        super().__init__()
+        self.local_folder = local_folder
+        self.remote_target = remote_target
+
+    def run(self):
+        if not shutil.which("rclone"):
+            self.failed.emit("rclone is not installed.")
+            return
+        if not self.remote_target:
+            self.failed.emit("No rclone destination configured.")
+            return
+        try:
+            cmd = [
+                "rclone", "copy", "--dry-run", "--update",
+                self.local_folder, self.remote_target,
+                *RCLONE_FILTER_ARGS,
+            ]
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+            if res.returncode != 0:
+                self.failed.emit((res.stderr or res.stdout or "").strip() or "Dry-run failed")
+                return
+            combined = "\n".join(p for p in (res.stderr.strip(), res.stdout.strip()) if p)
+            self.finished_ok.emit(combined or "No files would be uploaded (remote is already up to date).")
         except Exception as e:
             self.failed.emit(str(e))

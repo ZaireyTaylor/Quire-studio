@@ -64,6 +64,7 @@ fi
   --add-data "assets:assets" \
   --add-data "build_info.json:." \
   --add-data "edition_config.json:." \
+  --add-data "CHANGELOG.md:." \
   "${EXTRA_OVERLAY[@]}" \
   --add-data "$EN_GZ:spellchecker/resources" \
   --exclude-module PySide6.QtNetwork \

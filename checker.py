@@ -338,6 +338,8 @@ def is_unknown_word(token):
 
 
 _INLINE_CODE_RE = re.compile(r"`[^`]*`")
+_MD_LINK_TARGET_RE = re.compile(r"!?\[[^\]]*\]\(([^)\n]+)\)")
+_RAW_URL_RE = re.compile(r"https?://[^\s<>)\]]+")
 
 def _is_sentence_start(inner_text, match_start):
     if not inner_text or match_start < 0:
@@ -532,13 +534,21 @@ def find_misspelled_words(text, ignore_words=None):
     ignored = set(ignore_words or ())
     ignored_low = {w.lower() for w in ignored}
     hits = []
+    in_code_fence = False
     for blk_idx, line in enumerate(text.split("\n")):
+        if line.lstrip().startswith("```"):
+            in_code_fence = not in_code_fence
+            continue
+        if in_code_fence:
+            continue
         _style, _align, inner, pre_len, _suf_len = parse_block(line)
         if not inner:
             continue
         marker_spans = [(m.start(), m.end()) for m in INLINE_MARKER_RE.finditer(line)]
         code_spans = [(m.start(), m.end()) for m in _INLINE_CODE_RE.finditer(line)]
-        skip_spans = marker_spans + code_spans
+        link_spans = [(m.start(1), m.end(1)) for m in _MD_LINK_TARGET_RE.finditer(line)]
+        url_spans = [(m.start(), m.end()) for m in _RAW_URL_RE.finditer(line)]
+        skip_spans = marker_spans + code_spans + link_spans + url_spans
         for m in _WORD_RE.finditer(inner):
             w_start = pre_len + m.start()
             w_end = pre_len + m.end()
@@ -663,6 +673,17 @@ class SpellHighlighter(QSyntaxHighlighter):
                 self.setFormat(pos, 1, f)
 
     def highlightBlock(self, text):
+        prev_in_fence = (self.previousBlockState() == 1)
+        if text.lstrip().startswith("```"):
+            self.setCurrentBlockState(0 if prev_in_fence else 1)
+            self.setFormat(0, len(text), self._meta_fmt)
+            return
+        if prev_in_fence:
+            self.setCurrentBlockState(1)
+            self.setFormat(0, len(text), self._code_fmt)
+            return
+        self.setCurrentBlockState(0)
+
         style, _align, inner, pre_len, suf_len = parse_block(text)
         base_fmt = self._style_fmts.get(style, self._style_fmts["body"])
         if text.lstrip().startswith("> "):
@@ -679,6 +700,9 @@ class SpellHighlighter(QSyntaxHighlighter):
 
         marker_spans = [(m.start(), m.end(), m.group(1).strip()) for m in INLINE_MARKER_RE.finditer(text)]
         code_spans = [(m.start(), m.end()) for m in _INLINE_CODE_RE.finditer(text)]
+        link_target_spans = [(m.start(1), m.end(1)) for m in _MD_LINK_TARGET_RE.finditer(text)]
+        url_spans = [(m.start(), m.end()) for m in _RAW_URL_RE.finditer(text)]
+        spell_skip_spans = code_spans + link_target_spans + url_spans
         inline_skip = [(ms, me) for ms, me, _in in marker_spans] + code_spans
 
         def _make_bold(fmt):
@@ -709,7 +733,7 @@ class SpellHighlighter(QSyntaxHighlighter):
                 w_end = pre_len + m.end()
                 if any(w_start < me and w_end > ms for ms, me, _in in marker_spans):
                     continue
-                if any(w_start < ce and w_end > cs for cs, ce in code_spans):
+                if any(w_start < ce and w_end > cs for cs, ce in spell_skip_spans):
                     continue
                 token = m.group(0).strip("\x27\u2019").replace("\u2019", "\x27")
                 if not token or token.isupper():

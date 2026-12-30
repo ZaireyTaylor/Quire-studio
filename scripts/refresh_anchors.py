@@ -6,7 +6,11 @@ import os
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT_PATH = os.path.join(ROOT, ".agents", "plugins", "quire", "skills", "quire-dev", "anchors.md")
-TARGETS = ("main.py", "studio_tools.py", "feature_pack.py")
+TARGETS = (
+    "main.py", "studio_tools.py", "feature_pack.py",
+    "workspace_tabs.py", "panel_layout.py", "help_guide.py", "continuous_view.py",
+    "inline_images.py", "flowchart_svg.py",
+)
 
 
 def collect_anchors(rel_path):

@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from backup import resolve_project_backup_target
 from edition import PROFILE
 from exporter import (
     DEFAULT_EXPORT_PRESETS, PAGE_SIZES, compile_export_markdown,
@@ -265,6 +266,41 @@ class ShortcutsDialog(QDialog):
         return {key: ed.keySequence().toString(QKeySequence.PortableText) for key, ed in self._edits.items()}
 
 
+def fuzzy_match_score(query, text):
+    """Score query against text: higher is better, 0 means no match.
+
+    Prioritizes prefix > exact substring > word-boundary > ordered subsequence.
+    """
+    q = (query or "").strip().lower()
+    if not q:
+        return 1
+    t = (text or "").lower()
+    if q in t:
+        idx = t.find(q)
+        if idx == 0:
+            return 1000 - min(len(t), 200)
+        if idx > 0 and t[idx - 1] in (" ", "/", "_", "-", "."):
+            return 800 - min(idx, 200)
+        return 600 - min(idx, 200)
+    # Ordered subsequence match
+    ti = 0
+    score = 0
+    prev_hit = -2
+    for ch in q:
+        found = t.find(ch, ti)
+        if found == -1:
+            return 0
+        if found == prev_hit + 1:
+            score += 18
+        elif found == 0 or t[found - 1] in (" ", "/", "_", "-", "."):
+            score += 14
+        else:
+            score += 6
+        prev_hit = found
+        ti = found + 1
+    return max(1, score - min(len(t), 120) // 4)
+
+
 class CommandPaletteDialog(QDialog):
     def __init__(self, parent, items):
         super().__init__(parent)
@@ -289,11 +325,22 @@ class CommandPaletteDialog(QDialog):
     def _filter(self, query):
         q = query.strip().lower()
         self.lst.clear()
-        for label, kind, cb in self._items:
-            if not q or q in label.lower() or q in kind.lower():
-                it = QListWidgetItem(f"[{kind}]  {label}")
-                it.setData(Qt.UserRole, cb)
-                self.lst.addItem(it)
+        ranked = []
+        for idx, (label, kind, cb) in enumerate(self._items):
+            if not q:
+                ranked.append((0, idx, label, kind, cb))
+            else:
+                s_lbl = fuzzy_match_score(q, label)
+                s_kind = fuzzy_match_score(q, kind) // 2
+                best = max(s_lbl, s_kind)
+                if best > 0:
+                    ranked.append((best, idx, label, kind, cb))
+        if q:
+            ranked.sort(key=lambda r: (-r[0], r[1]))
+        for _score, _idx, label, kind, cb in ranked:
+            it = QListWidgetItem(f"[{kind}]  {label}")
+            it.setData(Qt.UserRole, cb)
+            self.lst.addItem(it)
         if self.lst.count() > 0:
             self.lst.setCurrentRow(0)
 
@@ -799,9 +846,68 @@ class PreferencesDialog(QDialog):
         self.idle_timeout_sp.setValue(int(round(parent.idle_timeout_seconds)))
         acf.addRow("Activity Clock Idle Pause:", self.idle_timeout_sp)
 
+        remote_row = QHBoxLayout()
         self.remote_ed = QLineEdit(parent.backup_remote or "")
         self.remote_ed.setPlaceholderText(PROFILE["cloud_placeholder"])
-        acf.addRow("rclone Remote Path:", self.remote_ed)
+        remote_row.addWidget(self.remote_ed, 1)
+        self.reconnect_btn = QPushButton("Reconnect Account")
+        self.reconnect_btn.setToolTip("Re-authenticate your rclone cloud account in the browser")
+        self.reconnect_btn.clicked.connect(
+            lambda: parent._reconnect_cloud_remote(
+                self.remote_ed.text().strip() or self.proj_remote_ed.text().strip(),
+                retry_backup=False,
+            )
+        )
+        remote_row.addWidget(self.reconnect_btn)
+        self.dry_run_btn = QPushButton("Preview Upload")
+        self.dry_run_btn.setToolTip("Run rclone --dry-run to preview what would be uploaded")
+        self.dry_run_btn.clicked.connect(
+            lambda: parent.preview_cloud_backup_dry_run(
+                resolve_project_backup_target(
+                    self.remote_ed.text().strip(),
+                    parent.tracker.root_folder if getattr(parent, "tracker", None) else "",
+                    per_project_subfolder=self.bkp_sub_chk.isChecked(),
+                    override_remote=self.proj_remote_ed.text().strip(),
+                )
+            )
+        )
+        remote_row.addWidget(self.dry_run_btn)
+        acf.addRow("rclone Remote Path:", remote_row)
+
+        self.bkp_sub_chk = QCheckBox("Separate cloud subfolder per project (recommended)")
+        self.bkp_sub_chk.setChecked(bool(getattr(parent, "backup_per_project_subfolder", True)))
+        acf.addRow("", self.bkp_sub_chk)
+
+        proj_root = parent.tracker.root_folder if getattr(parent, "tracker", None) else ""
+        proj_overrides = getattr(parent, "project_backup_remotes", {}) or {}
+        init_override = proj_overrides.get(os.path.abspath(proj_root), "") if proj_root else ""
+        self.proj_remote_ed = QLineEdit(init_override)
+        if proj_root:
+            self.proj_remote_ed.setPlaceholderText("Optional custom path for this project only")
+        else:
+            self.proj_remote_ed.setEnabled(False)
+            self.proj_remote_ed.setPlaceholderText("Open a project to set a per-project path")
+        acf.addRow("This Project Override:", self.proj_remote_ed)
+
+        self.bkp_preview_lbl = QLabel("")
+        muted_col = THEMES.get(parent.current_theme, {}).get("muted", "#9399b2")
+        self.bkp_preview_lbl.setStyleSheet(f"color: {muted_col}; font-size: 11px;")
+        self.bkp_preview_lbl.setWordWrap(True)
+        acf.addRow("", self.bkp_preview_lbl)
+
+        def _update_bkp_preview():
+            eff = resolve_project_backup_target(
+                self.remote_ed.text().strip(),
+                proj_root,
+                per_project_subfolder=self.bkp_sub_chk.isChecked(),
+                override_remote=self.proj_remote_ed.text().strip(),
+            )
+            self.bkp_preview_lbl.setText(f"Effective destination: {eff}" if eff else "Effective destination: Not configured")
+
+        self.remote_ed.textChanged.connect(_update_bkp_preview)
+        self.proj_remote_ed.textChanged.connect(_update_bkp_preview)
+        self.bkp_sub_chk.toggled.connect(_update_bkp_preview)
+        _update_bkp_preview()
 
         self.bkp_exit_chk = QCheckBox(f"Auto-backup to cloud when closing {PROFILE['app_name']}")
         self.bkp_exit_chk.setChecked(bool(parent.backup_on_exit))
@@ -863,6 +969,8 @@ class PreferencesDialog(QDialog):
             "idle_timeout_seconds": float(self.idle_timeout_sp.value()),
             "backup_remote": self.remote_ed.text().strip(),
             "backup_on_exit": self.bkp_exit_chk.isChecked(),
+            "backup_per_project_subfolder": self.bkp_sub_chk.isChecked(),
+            "project_backup_remote": self.proj_remote_ed.text().strip(),
             "shortcuts": {k: ed.keySequence().toString(QKeySequence.PortableText) for k, ed in self._sc_edits.items()},
         }
 

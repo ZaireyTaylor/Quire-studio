@@ -402,7 +402,7 @@ def format_reference_entry(
 
 def render_markdown_preview_html(
     text, root_folder="", theme=None, font_family="Georgia, serif", font_size="13pt",
-    padding="12px 18px",
+    padding="12px 18px", existing_pages=None, include_toc=False,
 ):
     """Render Markdown to clean themed HTML for Reading / Preview Mode (QTextBrowser)."""
     import html as _html
@@ -458,6 +458,15 @@ def render_markdown_preview_html(
             if ":" in inner:
                 return f"<span style='color:{muted}; font-size:90%;'>[{inner}]</span>"
             href = "wikilink:" + _quote(inner)
+            if existing_pages is not None:
+                norm_key = inner.replace("\\", "/").lower()
+                stem_key = norm_key.removesuffix(".md")
+                base_key = stem_key.rsplit("/", 1)[-1]
+                if norm_key not in existing_pages and stem_key not in existing_pages and base_key not in existing_pages:
+                    return (
+                        f"<a href='{href}' style='color:{muted}; text-decoration:underline;' "
+                        f"title='Click to create page'>{inner}<sup>+</sup></a>"
+                    )
             return f"<a href='{href}' style='color:{accent}; text-decoration:underline;'>{inner}</a>"
         s = re.sub(r"\[\[([^\[\]\n]+)\]\]", _wiki, s)
         # Footnote references [^1]
@@ -479,10 +488,33 @@ def render_markdown_preview_html(
     lines = (text or "").splitlines()
     out = []
     footnotes = []
+    headings = []  # list of (level, anchor_name, plain_title)
+    first_h1_out_idx = None
     i = 0
     in_code = False
+    code_lang = ""
     code_buf = []
     list_type = None  # "ul" or "ol"
+
+    _callout_colors = {
+        "NOTE": accent,
+        "TIP": "#a6e3a1",
+        "IMPORTANT": "#cba6f7",
+        "WARNING": "#f9e2af",
+        "CAUTION": "#f38ba8",
+    }
+
+    def _emit_code_block(lang, lines_buf):
+        raw_code = "\n".join(lines_buf)
+        if lang in ("mermaid", "flowchart", "graph"):
+            from flowchart_svg import render_mermaid_flowchart_html
+            chart_html = render_mermaid_flowchart_html(raw_code, theme=t)
+            if chart_html:
+                return chart_html
+        return (
+            f"<pre style='background:{quote_bg}; padding:8px 10px; border-radius:4px; "
+            f"white-space:pre-wrap; word-wrap:break-word;'>{_html.escape(raw_code)}</pre>"
+        )
 
     def _close_list():
         nonlocal list_type
@@ -496,10 +528,13 @@ def render_markdown_preview_html(
         if stripped.startswith("```"):
             _close_list()
             if in_code:
-                out.append(f"<pre style='background:{quote_bg}; padding:8px 10px; border-radius:4px; white-space:pre-wrap; word-wrap:break-word;'>{_html.escape(chr(10).join(code_buf))}</pre>")
+                out.append(_emit_code_block(code_lang, code_buf))
                 code_buf = []
+                code_lang = ""
                 in_code = False
             else:
+                info = stripped[3:].strip()
+                code_lang = info.split()[0].lower() if info else ""
                 in_code = True
             i += 1
             continue
@@ -548,20 +583,46 @@ def render_markdown_preview_html(
         # Headings & aligned blocks via parse_block
         style, align, inner, _pre, _suf = parse_block(line)
         align_css = f"text-align:{align};" if align in ("center", "right", "justify") else ""
-        if style == "title":
+        if style in ("title", "subtitle", "heading3"):
             _close_list()
-            out.append(f"<h1 style='{align_css} margin:14px 0 8px 0;'>{_inline(inner)}</h1>")
+            lvl = 1 if style == "title" else (2 if style == "subtitle" else 3)
+            anchor = f"hd-{len(headings)}"
+            plain_hd = strip_inline_markers(inner).strip() or "(Untitled)"
+            headings.append((lvl, anchor, plain_hd))
+            if lvl == 1:
+                out.append(f"<a name='{anchor}'></a><h1 style='{align_css} margin:14px 0 8px 0;'>{_inline(inner)}</h1>")
+                if first_h1_out_idx is None:
+                    first_h1_out_idx = len(out)
+            elif lvl == 2:
+                out.append(f"<a name='{anchor}'></a><h2 style='{align_css} margin:12px 0 6px 0;'>{_inline(inner)}</h2>")
+            else:
+                out.append(f"<a name='{anchor}'></a><h3 style='{align_css} margin:10px 0 4px 0;'>{_inline(inner)}</h3>")
             i += 1
             continue
-        if style == "subtitle":
+
+        # Callout box / admonition (> [!NOTE] ...)
+        co_m = re.match(r"^>\s*\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*(.*)$", stripped, re.IGNORECASE)
+        if co_m:
             _close_list()
-            out.append(f"<h2 style='{align_css} margin:12px 0 6px 0;'>{_inline(inner)}</h2>")
+            kind = co_m.group(1).upper()
+            title_txt = co_m.group(2).strip() or kind.title()
+            c_col = _callout_colors.get(kind, accent)
+            body_lines = []
             i += 1
-            continue
-        if style == "heading3":
-            _close_list()
-            out.append(f"<h3 style='{align_css} margin:10px 0 4px 0;'>{_inline(inner)}</h3>")
-            i += 1
+            while i < len(lines) and lines[i].strip().startswith(">"):
+                b_raw = lines[i].strip()[1:].lstrip()
+                body_lines.append(_inline(b_raw) if b_raw else "<br/>")
+                i += 1
+            body_html = "<br/>".join(body_lines) if body_lines else ""
+            out.append(
+                f"<table width='100%' cellspacing='0' cellpadding='0' style='margin:10px 0; border-collapse:collapse;'>"
+                f"<tr>"
+                f"<td width='4' style='background:{c_col};'></td>"
+                f"<td style='background:{quote_bg}; padding:8px 12px;'>"
+                f"<p style='margin:0 0 2px 0; color:{c_col}; font-weight:bold; font-size:92%;'>{_html.escape(title_txt)}</p>"
+                + (f"<p style='margin:0; color:{fg}; line-height:1.5;'>{body_html}</p>" if body_html else "")
+                + f"</td></tr></table>"
+            )
             continue
 
         # Blockquote
@@ -583,9 +644,17 @@ def render_markdown_preview_html(
             chk_m = re.match(r"^\[( |x|X)\]\s+(.*)$", item_txt)
             if chk_m:
                 if chk_m.group(1).lower() == "x":
-                    out.append(f"<li style='list-style-type:none;'>&#9745; <span style='color:{muted}; text-decoration:line-through;'>{_inline(chk_m.group(2))}</span></li>")
+                    out.append(
+                        f"<li style='list-style-type:none;'>"
+                        f"<a href='togglechk:{i}' style='text-decoration:none; color:{accent};'>&#9745;</a> "
+                        f"<span style='color:{muted}; text-decoration:line-through;'>{_inline(chk_m.group(2))}</span></li>"
+                    )
                 else:
-                    out.append(f"<li style='list-style-type:none;'>&#9744; {_inline(chk_m.group(2))}</li>")
+                    out.append(
+                        f"<li style='list-style-type:none;'>"
+                        f"<a href='togglechk:{i}' style='text-decoration:none; color:{muted};'>&#9744;</a> "
+                        f"{_inline(chk_m.group(2))}</li>"
+                    )
             else:
                 out.append(f"<li>{_inline(item_txt)}</li>")
             i += 1
@@ -607,8 +676,28 @@ def render_markdown_preview_html(
         i += 1
 
     if in_code and code_buf:
-        out.append(f"<pre style='background:{quote_bg}; padding:8px 10px; border-radius:4px; white-space:pre-wrap; word-wrap:break-word;'>{_html.escape(chr(10).join(code_buf))}</pre>")
+        out.append(_emit_code_block(code_lang, code_buf))
     _close_list()
+
+    if include_toc and len(headings) >= 3:
+        toc_items = []
+        for lvl, anchor, plain_hd in headings:
+            pad_left = 0 if lvl == 1 else (14 if lvl == 2 else 28)
+            toc_items.append(
+                f"<p style='margin:2px 0; padding-left:{pad_left}px;'>"
+                f"<a href='#{anchor}' style='color:{accent}; text-decoration:none;'>{_html.escape(plain_hd)}</a>"
+                f"</p>"
+            )
+        toc_html = (
+            f"<table width='100%' cellspacing='0' cellpadding='0' style='margin:10px 0 14px 0; border-collapse:collapse;'>"
+            f"<tr>"
+            f"<td style='background:{quote_bg}; border:1px solid {border}; padding:8px 12px; font-size:90%;'>"
+            f"<p style='margin:0 0 4px 0; color:{muted}; font-weight:bold;'>On This Page</p>"
+            + "".join(toc_items)
+            + f"</td></tr></table>"
+        )
+        ins_idx = first_h1_out_idx if first_h1_out_idx is not None else 0
+        out.insert(ins_idx, toc_html)
 
     if footnotes:
         out.append(f"<hr style='border:0; border-top:1px solid {border}; margin:18px 0 8px 0;' />")
