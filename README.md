@@ -50,7 +50,7 @@ Use **Help → Report a Bug...** inside Quire Studio to generate a sanitized dia
 
 ## License & Bundled Software
 
-Quire Studio's source code is released under the [MIT License](LICENSE).
+Quire Studio's source code is available under the [Quire Studio Non-Commercial License](LICENSE) — free to use, explore, and tinker with for non-commercial purposes, but not for resale. Your writing belongs 100% to you.
 
 Standalone release bundles also include the following third-party components under their own licenses:
 - **PySide6 / Qt 6** — LGPLv3 (dynamically linked inside the bundle)
