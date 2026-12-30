@@ -259,6 +259,7 @@ class TestUITools(QuireWindowTestCase):
 
             env = dict(os.environ)
             env["HOME"] = td
+            env.pop("XDG_CONFIG_HOME", None)
             tracker_py = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tracker.py")
             res = subprocess.run(
                 [sys.executable, tracker_py, "--main"],

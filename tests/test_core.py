@@ -695,7 +695,8 @@ class TestExporterAndTools(unittest.TestCase):
 
         wf_path = os.path.join(ROOT, ".github", "workflows", "build-windows.yml")
         self.assertTrue(os.path.isfile(wf_path))
-        wf_text = open(wf_path, "r", encoding="utf-8").read()
+        with open(wf_path, "r", encoding="utf-8") as f:
+            wf_text = f.read()
         for token in ("windows-latest", "scripts/build_windows.py", "QuireStudio-Windows-x86_64.zip"):
             self.assertIn(token, wf_text)
 
@@ -740,7 +741,8 @@ class TestExporterAndTools(unittest.TestCase):
 
         wf_path = os.path.join(ROOT, ".github", "workflows", "build-macos.yml")
         self.assertTrue(os.path.isfile(wf_path))
-        wf_text = open(wf_path, "r", encoding="utf-8").read()
+        with open(wf_path, "r", encoding="utf-8") as f:
+            wf_text = f.read()
         for token in ("macos-latest", "scripts/build_macos.py", "QuireStudio-macOS-arm64.zip"):
             self.assertIn(token, wf_text)
 

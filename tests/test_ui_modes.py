@@ -253,7 +253,7 @@ class TestUIModes(QuireWindowTestCase):
             dst = os.path.join(cfg_dir, "quire.json")
             with open(leg, "w", encoding="utf-8") as f:
                 f.write('{"theme": "Warm Sepia"}')
-            with patch.dict(os.environ, {"HOME": td_home}):
+            with patch.dict(os.environ, {"HOME": td_home, "XDG_CONFIG_HOME": ""}):
                 self.assertTrue(edition.migrate_legacy_config_file(dst, "scriptorium.json"))
                 self.assertTrue(os.path.isfile(dst))
                 self.assertFalse(edition.migrate_legacy_config_file(dst, "scriptorium.json"))
