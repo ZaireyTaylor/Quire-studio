@@ -17,6 +17,8 @@ edition_config.json
 
 # Local agent / workspace-only docs & plugin
 .agents/
+AGENTS.md
+TODO.md
 QUIRE_AGENT_SPEC.md
 SCRIPTORIUM_AGENT_SPEC.md
 
