@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (
     QMessageBox, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QSplitter, QStackedWidget, QTableWidget, QTableWidgetItem,
     QTabBar, QTabWidget, QTextBrowser, QTextEdit, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget
 )
-from edition import IS_PUBLIC, PROFILE, atomic_write_json, atomic_write_text, migrate_legacy_config_file
+from edition import IS_PUBLIC, PROFILE, atomic_write_json, atomic_write_text, get_config_file_path, migrate_legacy_config_file, subprocess_kwargs
 _HAS_SARDINIA_MAP = (not IS_PUBLIC) and (importlib.util.find_spec("sardinia_map") is not None)
 from tracker import (
     DEFAULT_STREAK_MIN_WORDS, ProjectTracker, count_words, format_duration,
@@ -82,7 +82,7 @@ from feature_pack import (
     move_to_project_trash,
 )
 
-CFG_PATH = os.path.expanduser(f"~/.config/{PROFILE['cfg_filename']}")
+CFG_PATH = get_config_file_path(PROFILE["cfg_filename"])
 
 def load_cfg():
     migrate_legacy_config_file(CFG_PATH, PROFILE["legacy_cfg_filename"])
@@ -6001,10 +6001,13 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
         cur = self.editor.textCursor()
         text = cur.selectedText().replace("\u2029", "\n") if cur.hasSelection() else self.editor.toPlainText()[cur.position():]
         if not self._tts.backend:
-            QMessageBox.information(
-                self, "Read Aloud Unavailable",
-                "Install a local Linux TTS tool (spd-say / speech-dispatcher or espeak-ng) to use Read Aloud.",
-            )
+            if sys.platform == "darwin":
+                hint = "Built-in macOS 'say' command was not found."
+            elif sys.platform.startswith("win"):
+                hint = "PowerShell with System.Speech is required on Windows for Read Aloud."
+            else:
+                hint = "Install a local Linux TTS tool (spd-say / speech-dispatcher or espeak-ng) to use Read Aloud."
+            QMessageBox.information(self, "Read Aloud Unavailable", hint)
             return
         if self._tts.speak(text):
             self.show_toast(f"Reading aloud ({self._tts.backend})")
@@ -6093,7 +6096,7 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
                     subprocess.run([
                         "rclone", "copy", "--update", self.tracker.root_folder, exit_target,
                         *RCLONE_FILTER_ARGS,
-                    ], capture_output=True, timeout=15)
+                    ], capture_output=True, timeout=15, **subprocess_kwargs())
                 except Exception:
                     pass
         if self._reconnect_worker is not None and self._reconnect_worker.isRunning():

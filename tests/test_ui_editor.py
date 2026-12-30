@@ -939,14 +939,22 @@ class TestUIEditor(QuireWindowTestCase):
                 self.assertIn(needle, help_blob)
             win.close()
 
-    def test_clipboard_image_paste_saves_png_and_renders_inline(self):
-        from PySide6.QtCore import QMimeData
+    def test_clipboard_image_paste_inline_and_continuous_view(self):
+        from PySide6.QtCore import QMimeData, QUrl
         from PySide6.QtGui import QColor, QImage
 
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as src_td:
             ch_p = os.path.join(td, "ch1.md")
             with open(ch_p, "w", encoding="utf-8") as f:
                 f.write("Paragraph before.\n")
+            arc = os.path.join(td, "Arc 1")
+            os.makedirs(arc)
+            with open(os.path.join(arc, "ch1.md"), "w", encoding="utf-8") as f:
+                f.write("Opening line.\n")
+            ext_png = os.path.join(src_td, "map-sketch.png")
+            qimg = QImage(180, 100, QImage.Format_ARGB32)
+            qimg.fill(QColor("#a6e3a1"))
+            self.assertTrue(qimg.save(ext_png, "PNG"))
 
             win = quire_main.QuireWindow(td)
             win.resize(1100, 760)
@@ -1001,32 +1009,13 @@ class TestUIEditor(QuireWindowTestCase):
             win.toggle_inline_images(True)
             _APP.processEvents()
             self.assertGreater(win.editor.inline_image_extra_margin(img_blk), 80.0)
-            win.close()
 
-    def test_clipboard_image_url_paste_and_continuous_view_inline_image(self):
-        from PySide6.QtCore import QMimeData, QUrl
-        from PySide6.QtGui import QColor, QImage
-
-        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as src_td:
-            ext_png = os.path.join(src_td, "map-sketch.png")
-            qimg = QImage(180, 100, QImage.Format_ARGB32)
-            qimg.fill(QColor("#a6e3a1"))
-            self.assertTrue(qimg.save(ext_png, "PNG"))
-
-            arc = os.path.join(td, "Arc 1")
-            os.makedirs(arc)
-            with open(os.path.join(arc, "ch1.md"), "w", encoding="utf-8") as f:
-                f.write("Opening line.\n")
-
-            win = quire_main.QuireWindow(td)
-            win.resize(1100, 760)
-            win.show()
+            # URL file paste inside nested folder copies image and inserts relative path
             win._open_chapter_rel("Arc 1/ch1.md")
-
-            md = QMimeData()
-            md.setUrls([QUrl.fromLocalFile(ext_png)])
-            self.assertTrue(win.editor.canInsertFromMimeData(md))
-            win.editor.insertFromMimeData(md)
+            url_md = QMimeData()
+            url_md.setUrls([QUrl.fromLocalFile(ext_png)])
+            self.assertTrue(win.editor.canInsertFromMimeData(url_md))
+            win.editor.insertFromMimeData(url_md)
             _APP.processEvents()
 
             self.assertIn("![map sketch](../images/map-sketch.png)", win.editor.toPlainText())
@@ -1036,30 +1025,38 @@ class TestUIEditor(QuireWindowTestCase):
             # Enter Continuous View and verify inline image margin + QImage paste
             win.toggle_continuous_mode(True, folder="Arc 1")
             _APP.processEvents()
-            blk = win.continuous_widget._blocks_by_rel["Arc 1/ch1.md"]
-            self.assertIsNotNone(blk.editor)
-            doc = blk.editor.document()
-            img_blk = None
-            b = doc.begin()
+            cblk = win.continuous_widget._blocks_by_rel["Arc 1/ch1.md"]
+            self.assertIsNotNone(cblk.editor)
+            cdoc = cblk.editor.document()
+            cimg_blk = None
+            b = cdoc.begin()
             while b.isValid():
                 if "![map sketch]" in b.text():
-                    img_blk = b
+                    cimg_blk = b
                     break
                 b = b.next()
-            self.assertIsNotNone(img_blk)
-            self.assertGreater(blk.editor.inline_image_extra_margin(img_blk), 90.0)
-            self.assertGreaterEqual(img_blk.blockFormat().bottomMargin(), 90.0)
-            self.assertFalse(blk.is_dirty())
+            self.assertIsNotNone(cimg_blk)
+            self.assertGreater(cblk.editor.inline_image_extra_margin(cimg_blk), 90.0)
+            self.assertGreaterEqual(cimg_blk.blockFormat().bottomMargin(), 90.0)
+            self.assertFalse(cblk.is_dirty())
+
+            # Toggling inline images inside Continuous View must not crash and updates margins
+            win.toggle_inline_images(False)
+            _APP.processEvents()
+            self.assertEqual(cblk.editor.inline_image_extra_margin(cimg_blk), 0.0)
+            win.toggle_inline_images(True)
+            _APP.processEvents()
+            self.assertGreater(cblk.editor.inline_image_extra_margin(cimg_blk), 90.0)
 
             # Paste a QImage directly inside Continuous View section
             p_md = QMimeData()
             p_img = QImage(120, 70, QImage.Format_ARGB32)
             p_img.fill(QColor("#f9e2af"))
             p_md.setImageData(p_img)
-            blk.editor.insertFromMimeData(p_md)
+            cblk.editor.insertFromMimeData(p_md)
             _APP.processEvents()
-            self.assertRegex(blk.editor.toPlainText(), r"!\[Pasted image\]\(\.\./images/paste_\d+_\d+(?:_\d+)?\.png\)")
-            self.assertTrue(blk.is_dirty())
+            self.assertRegex(cblk.editor.toPlainText(), r"!\[Pasted image\]\(\.\./images/paste_\d+_\d+(?:_\d+)?\.png\)")
+            self.assertTrue(cblk.is_dirty())
             win.toggle_continuous_mode(False)
             win.close()
 

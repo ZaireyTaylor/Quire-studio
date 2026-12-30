@@ -10,7 +10,7 @@
         "Icon": "quire",
         "Id": "org.quire.stats",
         "Name": "Quire Personal Stats",
-        "Version": "2.2.0"
+        "Version": "2.3.0"
     },
     "X-Plasma-API-Minimum-Version": "6.0",
     "KPackageStructure": "Plasma/Applet"

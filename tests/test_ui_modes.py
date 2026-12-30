@@ -685,7 +685,8 @@ class TestUIModes(QuireWindowTestCase):
             self.assertEqual(strict["current_streak"], 0)
             self.assertEqual(strict["active_days"], 0)
 
-    def test_wiki_browse_mode_and_timeline_mode_gating(self):
+    def test_wiki_browse_reader_ux_and_timeline_gating(self):
+        import re
         from PySide6.QtCore import QUrl
 
         # 1. Build script no longer copies widget desktop entries into ~/.config/autostart/
@@ -698,10 +699,21 @@ class TestUIModes(QuireWindowTestCase):
         with tempfile.TemporaryDirectory() as td:
             topic_dir = os.path.join(td, "Lore")
             os.makedirs(topic_dir, exist_ok=True)
+            filler = "\n".join(f"Line {i} of calm reference notes." for i in range(70))
+            home_md = (
+                "# Home\n"
+                "> [!TIP] Quick Start\n"
+                "> See [[Alchemy]] and use [[Checklist]] to verify steps. #index\n\n"
+                f"## Overview\n{filler}\n"
+                "### Footer Section\nEnd of home.\n"
+            )
+            chk_p = os.path.join(td, "Checklist.md")
             with open(os.path.join(td, "Home.md"), "w", encoding="utf-8") as f:
-                f.write("# Home\nSee [[Alchemy]] for details. #index\n")
+                f.write(home_md)
             with open(os.path.join(topic_dir, "Alchemy.md"), "w", encoding="utf-8") as f:
                 f.write("# Alchemy\nLinked from [[Home]]. #magic\n")
+            with open(chk_p, "w", encoding="utf-8") as f:
+                f.write("# Checklist\n- [ ] Read chapter\n- [x] Take notes\n\nBack to [[Home]].\n")
 
             win = quire_main.QuireWindow(td)
             # 2. Story Timeline only visible in story/narrative modes
@@ -716,127 +728,7 @@ class TestUIModes(QuireWindowTestCase):
                 self.assertTrue(win.act_timeline.isVisible(), f"act_timeline should show in {tl_mode}")
                 self.assertTrue(win.tl_pos_menu.menuAction().isVisible(), f"tl_pos_menu should show in {tl_mode}")
 
-            # 3. Wiki Browse / Use Mode with in-place navigation, history, backlinks & tags
-            win.switch_mode("wiki")
-            win.open_project(td)
-            self.assertEqual(win.read_mode_btn.text(), "Browse Wiki")
-            win._open_chapter_rel("Home.md")
-            win.toggle_read_mode(True)
-            self.assertEqual(win.read_mode_btn.text(), "Edit Page")
-            self.assertFalse(win.wiki_nav_bar.isHidden())
-            self.assertIs(win.editor_stack.currentWidget(), win.preview_page)
-            home_html = win.preview_browser.toHtml()
-            self.assertIn("#index", home_html)
-            self.assertIn("Backlinks (1)", home_html)
-            self.assertIn("Alchemy", home_html)
-
-            # Click [[Alchemy]] wikilink inside Wiki Browse Mode -> navigates in-place
-            win._on_preview_anchor_clicked(QUrl("wikilink:Alchemy"))
-            self.assertEqual(win.current_rel_path.replace("\\", "/"), "Lore/Alchemy.md")
-            self.assertTrue(win.wiki_back_btn.isEnabled())
-            self.assertFalse(win.wiki_fwd_btn.isEnabled())
-            import re
-            crumb_raw = win.wiki_breadcrumb_lbl.text()
-            crumb_plain = re.sub(r"<[^>]+>", "", crumb_raw)
-            self.assertIn("Lore › Alchemy", crumb_plain)
-            self.assertIn("wikifolder:Lore", crumb_raw)
-            alch_html = win.preview_browser.toHtml()
-            self.assertIn("#magic", alch_html)
-            self.assertIn("Home", alch_html)
-
-            # Back and Forward history work cleanly
-            win._wiki_go_back()
-            self.assertEqual(win.current_rel_path.replace("\\", "/"), "Home.md")
-            self.assertTrue(win.wiki_fwd_btn.isEnabled())
-            win._wiki_go_forward()
-            self.assertEqual(win.current_rel_path.replace("\\", "/"), "Lore/Alchemy.md")
-
-            # Returning to edit mode restores the editor on the navigated page
-            win.toggle_read_mode(False)
-            self.assertIs(win.editor_stack.currentWidget(), win.editor)
-            self.assertTrue(win.wiki_nav_bar.isHidden())
-            self.assertEqual(win.read_mode_btn.text(), "Browse Wiki")
-            self.assertIn("# Alchemy", win.editor.toPlainText())
-            win.close()
-
-    def test_wiki_reader_ux_checkbox_toggle_scroll_memory_and_backlink_cache(self):
-        from PySide6.QtCore import QUrl
-
-        with tempfile.TemporaryDirectory() as td:
-            filler = "\n".join(f"Line {i} of calm reference notes." for i in range(70))
-            home_md = (
-                "# Home\n"
-                "> [!TIP] Quick Start\n"
-                "> Use [[Checklist]] to verify steps.\n\n"
-                f"## Overview\n{filler}\n"
-                "### Footer Section\nEnd of home.\n"
-            )
-            chk_md = "# Checklist\n- [ ] Read chapter\n- [x] Take notes\n\nBack to [[Home]].\n"
-            home_p = os.path.join(td, "Home.md")
-            chk_p = os.path.join(td, "Checklist.md")
-            with open(home_p, "w", encoding="utf-8") as f:
-                f.write(home_md)
-            with open(chk_p, "w", encoding="utf-8") as f:
-                f.write(chk_md)
-
-            win = quire_main.QuireWindow(td)
-            win.switch_mode("wiki")
-            win.open_project(td)
-            win.resize(1100, 620)
-            win.show()
-            win._open_chapter_rel("Home.md")
-
-            # Entering Wiki Reading Mode hides redundant format bar and shows Outline button
-            win.toggle_read_mode(True)
-            _APP.processEvents()
-            self.assertTrue(win.format_bar.isHidden())
-            self.assertFalse(win.wiki_outline_btn.isHidden())
-            self.assertIn("On This Page", win.preview_browser.toHtml())
-            self.assertGreaterEqual(len(win._wiki_file_cache), 2)
-
-            # Scroll down on Home, click [[Checklist]], then Back restores scroll position
-            sb = win.preview_browser.verticalScrollBar()
-            self.assertGreater(sb.maximum(), 0)
-            sb.setValue(min(180, sb.maximum()))
-            saved_scroll = sb.value()
-            self.assertGreater(saved_scroll, 0)
-
-            win._on_preview_anchor_clicked(QUrl("wikilink:Checklist"))
-            _APP.processEvents()
-            self.assertEqual(win.current_rel_path, "Checklist.md")
-            self.assertEqual(win._wiki_nav_back, ["Home.md"])
-            self.assertEqual(win._wiki_scroll_memory.get("Home.md"), saved_scroll)
-
-            # Clicking checkbox in Reading Mode toggles - [ ] -> - [x] and saves to disk
-            win._on_preview_anchor_clicked(QUrl("togglechk:1"))
-            _APP.processEvents()
-            self.assertIn("- [x] Read chapter", win.editor.toPlainText())
-            with open(chk_p, "r", encoding="utf-8") as f:
-                self.assertIn("- [x] Read chapter", f.read())
-
-            # Back returns to Home and restores scroll position
-            win._wiki_go_back()
-            _APP.processEvents()
-            self.assertEqual(win.current_rel_path, "Home.md")
-            self.assertGreater(win.preview_browser.verticalScrollBar().value(), 0)
-
-            # Sidebar filter Enter jumps directly to matching page
-            win.tree_filter_edit.setText("Check")
-            _APP.processEvents()
-            self.assertTrue(win._open_first_visible_tree_item())
-            self.assertEqual(win.current_rel_path, "Checklist.md")
-
-            # Returning to Edit Mode restores the format bar
-            win.toggle_read_mode(False)
-            self.assertFalse(win.format_bar.isHidden())
-            win.close()
-
-    def test_reading_mode_auto_hides_notes_and_compacts_explorer_sidebar(self):
-        with tempfile.TemporaryDirectory() as td:
-            with open(os.path.join(td, "Home.md"), "w", encoding="utf-8") as f:
-                f.write("# Home\nWelcome to the vault.\n")
-
-            win = quire_main.QuireWindow(td)
+            # 3. Wiki Edit Mode baseline before entering Reading / Browse Mode
             win.switch_mode("wiki")
             win.open_project(td)
             win.resize(1200, 720)
@@ -844,14 +736,21 @@ class TestUIModes(QuireWindowTestCase):
             win.toggle_notes_pane(True)
             win.toggle_left_pane(True)
             _APP.processEvents()
+            self.assertEqual(win.read_mode_btn.text(), "Browse Wiki")
             self.assertFalse(win.notes_box.isHidden())
             self.assertFalse(win.left_btn_bar.isHidden())
             self.assertFalse(win.tree.isHeaderHidden())
             self.assertEqual(win.tree_filter_edit.placeholderText(), "Filter pages...")
 
-            # Entering Reading Mode auto-hides Notes and compacts the Topics/Pages sidebar
+            # 4. Entering Wiki Browse / Reading Mode hides format bar + notes, compacts sidebar, shows TOC & backlinks
+            win._open_chapter_rel("Home.md")
             win.toggle_read_mode(True)
             _APP.processEvents()
+            self.assertEqual(win.read_mode_btn.text(), "Edit Page")
+            self.assertFalse(win.wiki_nav_bar.isHidden())
+            self.assertIs(win.editor_stack.currentWidget(), win.preview_page)
+            self.assertTrue(win.format_bar.isHidden())
+            self.assertFalse(win.wiki_outline_btn.isHidden())
             self.assertTrue(win.notes_box.isHidden())
             self.assertTrue(win.left_btn_bar.isHidden())
             self.assertTrue(win.tree.isHeaderHidden())
@@ -863,12 +762,79 @@ class TestUIModes(QuireWindowTestCase):
             self.assertGreaterEqual(left_idx, 0)
             self.assertLessEqual(win.splitter.sizes()[left_idx], 195)
 
-            # Exiting Reading Mode restores Notes and the full sidebar
+            home_html = win.preview_browser.toHtml()
+            self.assertIn("On This Page", home_html)
+            self.assertIn("#index", home_html)
+            self.assertIn("Backlinks (2)", home_html)
+            self.assertIn("Alchemy", home_html)
+            self.assertIn("Checklist", home_html)
+            self.assertGreaterEqual(len(win._wiki_file_cache), 3)
+
+            # 5. Scroll memory + in-place [[Alchemy]] navigation + breadcrumbs + Back/Forward
+            sb = win.preview_browser.verticalScrollBar()
+            self.assertGreater(sb.maximum(), 0)
+            sb.setValue(min(180, sb.maximum()))
+            saved_scroll = sb.value()
+            self.assertGreater(saved_scroll, 0)
+
+            win._on_preview_anchor_clicked(QUrl("wikilink:Alchemy"))
+            _APP.processEvents()
+            self.assertEqual(win.current_rel_path.replace("\\", "/"), "Lore/Alchemy.md")
+            self.assertTrue(win.wiki_back_btn.isEnabled())
+            self.assertFalse(win.wiki_fwd_btn.isEnabled())
+            self.assertEqual(win._wiki_nav_back, ["Home.md"])
+            self.assertEqual(win._wiki_scroll_memory.get("Home.md"), saved_scroll)
+            crumb_raw = win.wiki_breadcrumb_lbl.text()
+            crumb_plain = re.sub(r"<[^>]+>", "", crumb_raw)
+            self.assertIn("Lore › Alchemy", crumb_plain)
+            self.assertIn("wikifolder:Lore", crumb_raw)
+            alch_html = win.preview_browser.toHtml()
+            self.assertIn("#magic", alch_html)
+            self.assertIn("Home", alch_html)
+
+            win._wiki_go_back()
+            _APP.processEvents()
+            self.assertEqual(win.current_rel_path.replace("\\", "/"), "Home.md")
+            self.assertTrue(win.wiki_fwd_btn.isEnabled())
+            self.assertGreater(win.preview_browser.verticalScrollBar().value(), 0)
+            win._wiki_go_forward()
+            self.assertEqual(win.current_rel_path.replace("\\", "/"), "Lore/Alchemy.md")
+
+            # 6. Navigate to Checklist via Home, toggle checkbox in Reading Mode & verify disk save
+            win._wiki_go_back()
+            _APP.processEvents()
+            win._on_preview_anchor_clicked(QUrl("wikilink:Checklist"))
+            _APP.processEvents()
+            self.assertEqual(win.current_rel_path, "Checklist.md")
+            self.assertEqual(win._wiki_scroll_memory.get("Home.md"), saved_scroll)
+
+            win._on_preview_anchor_clicked(QUrl("togglechk:1"))
+            _APP.processEvents()
+            self.assertIn("- [x] Read chapter", win.editor.toPlainText())
+            with open(chk_p, "r", encoding="utf-8") as f:
+                self.assertIn("- [x] Read chapter", f.read())
+
+            # Back returns to Home and restores scroll position; sidebar filter Enter jumps to Checklist
+            win._wiki_go_back()
+            _APP.processEvents()
+            self.assertEqual(win.current_rel_path, "Home.md")
+            self.assertGreater(win.preview_browser.verticalScrollBar().value(), 0)
+            win.tree_filter_edit.setText("Check")
+            _APP.processEvents()
+            self.assertTrue(win._open_first_visible_tree_item())
+            self.assertEqual(win.current_rel_path, "Checklist.md")
+
+            # 7. Exiting Reading Mode restores editor, format bar, notes, and full sidebar
             win.toggle_read_mode(False)
             _APP.processEvents()
+            self.assertIs(win.editor_stack.currentWidget(), win.editor)
+            self.assertTrue(win.wiki_nav_bar.isHidden())
+            self.assertFalse(win.format_bar.isHidden())
             self.assertFalse(win.notes_box.isHidden())
             self.assertFalse(win.left_btn_bar.isHidden())
             self.assertFalse(win.tree.isHeaderHidden())
             self.assertNotEqual(win.left_hdr.text(), "EXPLORE")
             self.assertFalse(win.outline_btn.isHidden())
+            self.assertEqual(win.read_mode_btn.text(), "Browse Wiki")
+            self.assertIn("# Checklist", win.editor.toPlainText())
             win.close()

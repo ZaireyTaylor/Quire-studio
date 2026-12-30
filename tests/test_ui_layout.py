@@ -3,18 +3,6 @@ from tests._base import _APP
 
 
 class TestUILayout(QuireWindowTestCase):
-    def test_window_state_persistence(self):
-        quire_main.save_cfg({"window_state": "fullscreen", "window_size": [1280, 720]})
-        win = quire_main.QuireWindow()
-        self.assertEqual(win._initial_window_state, "fullscreen")
-        self.assertEqual([win.width(), win.height()], [1280, 720])
-        win.show_with_saved_state()
-        self.assertTrue(win.fullscreen_act.isChecked())
-        win.close()
-        saved = quire_main.load_cfg()
-        self.assertIn(saved.get("window_state"), ("fullscreen", "normal", "maximized"))
-        self.assertEqual(saved.get("window_size"), [1280, 720])
-
     def test_format_bar_customization_and_hover_minimize(self):
         from PySide6.QtCore import QEvent
 
@@ -519,17 +507,26 @@ class TestUILayout(QuireWindowTestCase):
             self.assertEqual(win.format_bar.height(), 34)
             win.close()
 
-    def test_timeline_bar_state_persists_across_relaunch(self):
+    def test_window_and_timeline_state_persistence(self):
+        quire_main.save_cfg({"window_state": "fullscreen", "window_size": [1280, 720]})
         with tempfile.TemporaryDirectory() as td:
             with open(os.path.join(td, "Ch1.md"), "w", encoding="utf-8") as f:
                 f.write("# Chapter 1\nHello.\n")
 
             win = quire_main.QuireWindow(td)
+            self.assertEqual(win._initial_window_state, "fullscreen")
+            self.assertEqual([win.width(), win.height()], [1280, 720])
+            win.show_with_saved_state()
+            self.assertTrue(win.fullscreen_act.isChecked())
             win.open_project(td)
             win.toggle_timeline_dock(False)
             self.assertTrue(win.bottom_dock.isHidden())
             self.assertTrue(win.bottom_expand_btn.isHidden())
             win.close()
+
+            saved = quire_main.load_cfg()
+            self.assertIn(saved.get("window_state"), ("fullscreen", "normal", "maximized"))
+            self.assertEqual(saved.get("window_size"), [1280, 720])
 
             win2 = quire_main.QuireWindow(td)
             win2.open_project(td)

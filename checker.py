@@ -4,7 +4,7 @@ import json
 import os
 import re
 from PySide6.QtGui import QColor, QFont, QSyntaxHighlighter, QTextCharFormat
-from edition import IS_PUBLIC, PROFILE, atomic_write_json, load_personal_overlay, migrate_legacy_config_file
+from edition import IS_PUBLIC, PROFILE, atomic_write_json, get_config_file_path, load_personal_overlay, migrate_legacy_config_file
 from formatting import DEFAULT_TEXT_STYLES, INLINE_MARKER_RE, parse_block
 
 _NZ_SUPPLEMENT = (
@@ -261,7 +261,7 @@ def load_project_lore_words(root_folder):
         _invalidate_suggestion_caches()
     return len(learned)
 
-_CUSTOM_DICT_PATH = os.path.expanduser(f"~/.config/{PROFILE['dict_filename']}")
+_CUSTOM_DICT_PATH = get_config_file_path(PROFILE["dict_filename"])
 _SUGGEST_CACHE = {}
 _BY_CHAR_LEN = None
 

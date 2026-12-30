@@ -1,6 +1,7 @@
 import datetime
 import os
 import platform
+import re
 import sys
 import threading
 import traceback
@@ -14,7 +15,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout, QLabel, QLineEdit, QPushButton, QTextEdit, QVBoxLayout,
 )
 
-from edition import PROFILE, atomic_write_text
+from edition import PROFILE, atomic_write_text, get_config_file_path
 
 _CRASH_LOGGER_INSTALLED = False
 _ORIG_SYS_EXCEPTHOOK = None
@@ -31,20 +32,27 @@ _BUG_CATEGORIES = (
 
 
 def get_crash_log_path():
-    return os.path.expanduser(f"~/.config/{PROFILE['crash_log_filename']}")
+    return get_config_file_path(PROFILE["crash_log_filename"])
 
 
 def get_local_bug_log_path():
-    return os.path.expanduser(f"~/.config/{PROFILE['local_bug_log_filename']}")
+    return get_config_file_path(PROFILE["local_bug_log_filename"])
 
 
 def _sanitize_paths(text):
     if not text:
         return ""
+    out = text
     home = os.path.expanduser("~")
     if home and home != "~":
-        return text.replace(home, "~")
-    return text
+        out = out.replace(home, "~")
+        out = out.replace(home.replace("\\", "/"), "~")
+        out = out.replace(home.replace("/", "\\"), "~")
+    out = re.sub(r"[A-Za-z]:\\Users\\[^\\\s\"']+", "~", out)
+    out = re.sub(r"[A-Za-z]:/Users/[^/\s\"']+", "~", out)
+    out = re.sub(r"/Users/[^/\s\"']+", "~", out)
+    out = re.sub(r"/home/[^/\s\"']+", "~", out)
+    return out
 
 
 def _append_crash_entry(entry_text, log_path=None, max_lines=300):

@@ -8,7 +8,7 @@ from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QFormLayout, QHBoxLayout,
     QLabel, QLineEdit, QMessageBox, QProgressBar, QPushButton, QTextEdit, QVBoxLayout
 )
-from edition import IS_PUBLIC, PROFILE, load_personal_overlay
+from edition import IS_PUBLIC, PROFILE, load_personal_overlay, subprocess_kwargs
 from exporter import _get_ignored, _sort_by_project_order
 
 REVIEW_PRESETS = {
@@ -132,6 +132,7 @@ def _list_ollama_models(bin_path):
             capture_output=True,
             text=True,
             timeout=2,
+            **subprocess_kwargs(),
         )
         if res.returncode == 0 and res.stdout:
             models = []
@@ -358,6 +359,7 @@ class AntigravityWorker(QThread):
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,
+                    **subprocess_kwargs(),
                 )
             else:
                 cmd = _build_stdin_command(spec["id"], cli_bin, self.model_tier)
@@ -369,6 +371,7 @@ class AntigravityWorker(QThread):
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,
+                    **subprocess_kwargs(),
                 )
                 if self._proc.stdin is not None:
                     try:

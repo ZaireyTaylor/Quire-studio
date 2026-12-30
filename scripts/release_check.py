@@ -181,6 +181,39 @@ def check_git_privacy():
     return True, "0 personal novel lore matches in git-tracked files"
 
 
+def check_cross_platform_packaging():
+    issues = []
+    ico_p = os.path.join(ROOT, "assets", "quire-studio.ico")
+    if not os.path.isfile(ico_p):
+        issues.append("Missing assets/quire-studio.ico")
+    else:
+        with open(ico_p, "rb") as f:
+            if f.read(4) != b"\x00\x00\x01\x00":
+                issues.append("Invalid ICO header in assets/quire-studio.ico")
+
+    icns_p = os.path.join(ROOT, "assets", "quire-studio.icns")
+    if not os.path.isfile(icns_p):
+        issues.append("Missing assets/quire-studio.icns")
+    else:
+        with open(icns_p, "rb") as f:
+            if f.read(4) != b"icns":
+                issues.append("Invalid ICNS header in assets/quire-studio.icns")
+
+    required_files = (
+        os.path.join("scripts", "build_windows.py"),
+        os.path.join("scripts", "build_macos.py"),
+        os.path.join(".github", "workflows", "build-windows.yml"),
+        os.path.join(".github", "workflows", "build-macos.yml"),
+    )
+    for rel in required_files:
+        if not os.path.isfile(os.path.join(ROOT, rel)):
+            issues.append(f"Missing {rel}")
+
+    if issues:
+        return False, "; ".join(issues)
+    return True, "ICO/ICNS valid; Windows & macOS builders + CI workflows present"
+
+
 def main():
     with_tests = "--with-tests" in sys.argv[1:]
     checks = [
@@ -188,6 +221,7 @@ def main():
         ("Public Edition Isolation", check_public_isolation),
         ("Git Privacy Audit", check_git_privacy),
         ("Portability & Qt 6 Audit", check_portability_qt6),
+        ("Cross-Platform Packaging", check_cross_platform_packaging),
         ("Plugin & SKILL.md Cap", check_plugin_and_skill),
         ("Plasmoid & Autostart", check_plasmoid_and_autostart),
     ]

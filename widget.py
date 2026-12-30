@@ -7,11 +7,11 @@ from PySide6.QtGui import QFont, QIcon
 from PySide6.QtWidgets import (
     QApplication, QHBoxLayout, QLabel, QProgressBar, QPushButton, QVBoxLayout, QWidget
 )
-from edition import PROFILE, atomic_write_json, migrate_legacy_config_file
+from edition import PROFILE, atomic_write_json, get_config_file_path, migrate_legacy_config_file, subprocess_kwargs
 from tracker import ProjectTracker, format_duration
 from themes import THEMES
 
-CFG_PATH = os.path.expanduser(f"~/.config/{PROFILE['cfg_filename']}")
+CFG_PATH = get_config_file_path(PROFILE["cfg_filename"])
 
 class StatsWidget(QWidget):
     def __init__(self):
@@ -144,11 +144,12 @@ class StatsWidget(QWidget):
 
     def launch_app(self):
         base = os.path.dirname(os.path.abspath(sys.argv[0]))
-        bundled = os.path.join(base, PROFILE["binary_name"])
+        bin_name = PROFILE["binary_name"] + (".exe" if sys.platform.startswith("win") else "")
+        bundled = os.path.join(base, bin_name)
         if os.path.isfile(bundled):
-            subprocess.Popen([bundled])
+            subprocess.Popen([bundled], **subprocess_kwargs())
         else:
-            subprocess.Popen([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "main.py")])
+            subprocess.Popen([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "main.py")], **subprocess_kwargs())
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:

@@ -1,5 +1,9 @@
 import copy
 import re
+from edition import default_mono_font, default_serif_font
+
+_SERIF_FONT = default_serif_font()
+_MONO_FONT = default_mono_font()
 
 VALID_ALIGNS = ("left", "center", "right", "justify")
 
@@ -26,17 +30,17 @@ STYLE_PRESETS = {
         "line_spacing": 1.35,
     },
     "Academic 12pt": {
-        "title": {"family": "Liberation Serif", "size": 16, "bold": True, "italic": False},
-        "subtitle": {"family": "Liberation Serif", "size": 14, "bold": True, "italic": False},
-        "heading3": {"family": "Liberation Serif", "size": 12, "bold": True, "italic": True},
-        "body": {"family": "Liberation Serif", "size": 12, "bold": False, "italic": False},
+        "title": {"family": _SERIF_FONT, "size": 16, "bold": True, "italic": False},
+        "subtitle": {"family": _SERIF_FONT, "size": 14, "bold": True, "italic": False},
+        "heading3": {"family": _SERIF_FONT, "size": 12, "bold": True, "italic": True},
+        "body": {"family": _SERIF_FONT, "size": 12, "bold": False, "italic": False},
         "line_spacing": 2.0,
     },
     "Typewriter Mono": {
-        "title": {"family": "Monospace", "size": 18, "bold": True, "italic": False},
-        "subtitle": {"family": "Monospace", "size": 14, "bold": True, "italic": False},
-        "heading3": {"family": "Monospace", "size": 12, "bold": True, "italic": False},
-        "body": {"family": "Monospace", "size": 11, "bold": False, "italic": False},
+        "title": {"family": _MONO_FONT, "size": 18, "bold": True, "italic": False},
+        "subtitle": {"family": _MONO_FONT, "size": 14, "bold": True, "italic": False},
+        "heading3": {"family": _MONO_FONT, "size": 12, "bold": True, "italic": False},
+        "body": {"family": _MONO_FONT, "size": 11, "bold": False, "italic": False},
         "line_spacing": 1.5,
     },
 }

@@ -22,6 +22,7 @@ import secrets
 import shutil
 import statistics
 import subprocess
+import sys
 
 from PySide6.QtCore import QPoint, QRectF, Qt
 from PySide6.QtGui import QBrush, QColor, QFont, QPainter, QPen, QTextCursor
@@ -32,7 +33,7 @@ from PySide6.QtWidgets import (
     QTabWidget, QTextEdit, QVBoxLayout, QWidget,
 )
 
-from edition import atomic_write_json, atomic_write_text
+from edition import atomic_write_json, atomic_write_text, subprocess_kwargs
 from formatting import INLINE_MARKER_RE, strip_alignment_tags, strip_inline_markers
 from project_tree import safe_subpath
 from tracker import count_words
@@ -946,10 +947,19 @@ class LocalLinkMapDialog(QDialog):
 # 6. Optional Local Read-Aloud (TTS)
 # ---------------------------------------------------------------------------
 
-def detect_tts_backend():
-    """Return the first available local Linux TTS command name, or None."""
+def detect_tts_backend(platform_name=None, which_fn=None):
+    """Return the first available local TTS command name for the current OS, or None."""
+    plat = (platform_name or sys.platform).lower()
+    which = which_fn or shutil.which
+    if plat == "darwin":
+        return "say" if which("say") else None
+    if plat.startswith("win"):
+        for cmd in ("powershell", "pwsh"):
+            if which(cmd):
+                return cmd
+        return None
     for cmd in ("spd-say", "espeak-ng", "espeak"):
-        if shutil.which(cmd):
+        if which(cmd):
             return cmd
     return None
 
@@ -989,7 +999,7 @@ class ReadAloudController:
             spd = shutil.which("spd-say")
             if spd:
                 try:
-                    subprocess.run([spd, "-S"], check=False, capture_output=True, timeout=0.5)
+                    subprocess.run([spd, "-S"], check=False, capture_output=True, timeout=0.5, **subprocess_kwargs())
                 except Exception:
                     pass
 
@@ -1004,10 +1014,26 @@ class ReadAloudController:
         if not clean:
             return False
         try:
-            self._proc = subprocess.Popen(
-                [exe, clean],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            )
+            if self.backend in ("powershell", "pwsh"):
+                ps_cmd = (
+                    "Add-Type -AssemblyName System.Speech; "
+                    "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+                    "$s.Speak([Console]::In.ReadToEnd())"
+                )
+                self._proc = subprocess.Popen(
+                    [exe, "-NoProfile", "-Command", ps_cmd],
+                    stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    **subprocess_kwargs(),
+                )
+                if self._proc.stdin is not None:
+                    self._proc.stdin.write(clean.encode("utf-8"))
+                    self._proc.stdin.close()
+            else:
+                self._proc = subprocess.Popen(
+                    [exe, clean],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    **subprocess_kwargs(),
+                )
             return True
         except Exception:
             self._proc = None
@@ -1104,6 +1130,7 @@ def _run_git(root_folder, args):
     return subprocess.run(
         [git] + list(args),
         cwd=root_folder, capture_output=True, text=True, check=False,
+        **subprocess_kwargs(),
     )
 
 

@@ -605,4 +605,145 @@ class TestExporterAndTools(unittest.TestCase):
             self.assertIn("![Flowchart 1](", out_md)
             self.assertTrue(os.path.isfile(os.path.join(td, "flowchart_1.png")))
 
+    def test_cross_platform_config_paths_and_bug_sanitizer(self):
+        import bug_reporter
+        from edition import get_config_dir, get_config_file_path
+
+        # Linux default and XDG_CONFIG_HOME
+        self.assertEqual(
+            get_config_file_path("quire-studio.json", platform_name="linux", env={}),
+            os.path.join(os.path.expanduser("~/.config"), "quire-studio.json"),
+        )
+        self.assertEqual(
+            get_config_dir(platform_name="linux", env={"XDG_CONFIG_HOME": "/tmp/custom_cfg"}),
+            "/tmp/custom_cfg",
+        )
+        # Windows APPDATA
+        win_dir = get_config_dir(platform_name="win32", env={"APPDATA": r"C:\Users\Alice\AppData\Roaming"})
+        self.assertTrue(win_dir.endswith("Quire"))
+        self.assertIn("Alice", win_dir)
+        # macOS Application Support
+        mac_file = get_config_file_path("quire-studio.json", platform_name="darwin", env={})
+        self.assertTrue(mac_file.endswith(os.path.join("Library", "Application Support", "Quire", "quire-studio.json")))
+
+        # Bug reporter path sanitizer scrubs Linux, macOS, and Windows user homes
+        raw = (
+            r"Linux /home/alice/Book/ch1.md | "
+            r"macOS /Users/bob/Docs/ch2.md | "
+            r"Win C:\Users\Carol\Notes\ch3.md | "
+            r"WinSlash C:/Users/Dave/Notes/ch4.md"
+        )
+        cleaned = bug_reporter._sanitize_paths(raw)
+        for name in ("alice", "bob", "Carol", "Dave"):
+            self.assertNotIn(name, cleaned)
+        self.assertIn("~/Book/ch1.md", cleaned)
+        self.assertIn("~/Docs/ch2.md", cleaned)
+        self.assertIn(r"~\Notes\ch3.md", cleaned)
+        self.assertIn("~/Notes/ch4.md", cleaned)
+
+    def test_cross_platform_subprocess_tts_and_fonts(self):
+        from edition import default_mono_font, default_serif_font, subprocess_kwargs
+        from feature_pack import detect_tts_backend
+
+        self.assertEqual(subprocess_kwargs("win32"), {"creationflags": 0x08000000})
+        self.assertEqual(subprocess_kwargs("linux"), {})
+        self.assertEqual(subprocess_kwargs("darwin"), {})
+
+        self.assertEqual(default_serif_font("linux"), "Liberation Serif")
+        self.assertEqual(default_serif_font("win32"), "Times New Roman")
+        self.assertEqual(default_serif_font("darwin"), "Times New Roman")
+        self.assertEqual(default_mono_font("linux"), "Monospace")
+        self.assertEqual(default_mono_font("win32"), "Consolas")
+        self.assertEqual(default_mono_font("darwin"), "Menlo")
+
+        self.assertEqual(detect_tts_backend("darwin", which_fn=lambda c: "/usr/bin/say" if c == "say" else None), "say")
+        self.assertIsNone(detect_tts_backend("darwin", which_fn=lambda _c: None))
+        self.assertEqual(detect_tts_backend("win32", which_fn=lambda c: "C:\\pwsh.exe" if c == "pwsh" else None), "pwsh")
+        self.assertEqual(detect_tts_backend("win32", which_fn=lambda c: "C:\\powershell.exe" if c == "powershell" else None), "powershell")
+        self.assertEqual(detect_tts_backend("linux", which_fn=lambda c: "/usr/bin/espeak-ng" if c == "espeak-ng" else None), "espeak-ng")
+
+    def test_windows_icon_and_build_script_contract(self):
+        import importlib.util
+        import struct
+        import updater
+
+        ico_path = os.path.join(ROOT, "assets", "quire-studio.ico")
+        self.assertTrue(os.path.isfile(ico_path))
+        with open(ico_path, "rb") as f:
+            raw = f.read()
+        self.assertEqual(raw[:4], b"\x00\x00\x01\x00")
+        frame_count = struct.unpack("<H", raw[4:6])[0]
+        self.assertGreaterEqual(frame_count, 4)
+
+        spec = importlib.util.spec_from_file_location("build_windows", os.path.join(ROOT, "scripts", "build_windows.py"))
+        bw = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bw)
+
+        self.assertEqual(bw.archive_name("x86_64"), "QuireStudio-Windows-x86_64.zip")
+        self.assertTrue(updater.expected_asset_name(arch="x86_64", platform_name="win32").endswith("-Windows-x86_64.zip"))
+
+        cmd = bw.build_pyinstaller_cmd("pyinstaller.exe", r"C:\en.json.gz", ico_path, path_sep=";")
+        self.assertIn("--icon", cmd)
+        self.assertIn(ico_path, cmd)
+        self.assertIn("sardinia_map", cmd)
+        self.assertIn("--exclude-module", cmd)
+        self.assertIn("dicts;dicts", cmd)
+        self.assertIn(r"C:\en.json.gz;spellchecker/resources", cmd)
+        joined = " ".join(cmd)
+        self.assertNotIn("personal_overlay.json", joined)
+        self.assertNotIn("QuirePersonal", joined)
+
+        wf_path = os.path.join(ROOT, ".github", "workflows", "build-windows.yml")
+        self.assertTrue(os.path.isfile(wf_path))
+        wf_text = open(wf_path, "r", encoding="utf-8").read()
+        for token in ("windows-latest", "scripts/build_windows.py", "QuireStudio-Windows-x86_64.zip"):
+            self.assertIn(token, wf_text)
+
+    def test_macos_icon_and_build_script_contract(self):
+        import importlib.util
+        import struct
+        import updater
+
+        icns_path = os.path.join(ROOT, "assets", "quire-studio.icns")
+        self.assertTrue(os.path.isfile(icns_path))
+        with open(icns_path, "rb") as f:
+            raw = f.read()
+        self.assertEqual(raw[:4], b"icns")
+        declared_len = struct.unpack(">I", raw[4:8])[0]
+        self.assertEqual(declared_len, len(raw))
+        ostypes = set()
+        pos = 8
+        while pos + 8 <= len(raw):
+            ostypes.add(raw[pos:pos + 4])
+            chunk_len = struct.unpack(">I", raw[pos + 4:pos + 8])[0]
+            self.assertGreater(chunk_len, 8)
+            pos += chunk_len
+        for tag in (b"icp4", b"ic08", b"ic10"):
+            self.assertIn(tag, ostypes)
+
+        spec = importlib.util.spec_from_file_location("build_macos", os.path.join(ROOT, "scripts", "build_macos.py"))
+        bm = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bm)
+
+        self.assertEqual(bm.archive_name("arm64"), "QuireStudio-macOS-arm64.zip")
+        self.assertTrue(updater.expected_asset_name(arch="arm64", platform_name="darwin").endswith("-macOS-arm64.zip"))
+
+        cmd = bm.build_pyinstaller_cmd("pyinstaller", "/tmp/en.json.gz", icns_path)
+        self.assertIn("--icon", cmd)
+        self.assertIn(icns_path, cmd)
+        self.assertIn("--osx-bundle-identifier", cmd)
+        self.assertIn("--exclude-module", cmd)
+        self.assertIn("sardinia_map", cmd)
+        joined = " ".join(cmd)
+        self.assertNotIn("personal_overlay.json", joined)
+        self.assertNotIn("QuirePersonal", joined)
+
+        wf_path = os.path.join(ROOT, ".github", "workflows", "build-macos.yml")
+        self.assertTrue(os.path.isfile(wf_path))
+        wf_text = open(wf_path, "r", encoding="utf-8").read()
+        for token in ("macos-latest", "scripts/build_macos.py", "QuireStudio-macOS-arm64.zip"):
+            self.assertIn(token, wf_text)
+
+
+
 

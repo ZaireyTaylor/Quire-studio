@@ -6,7 +6,7 @@ import shutil
 import subprocess
 import tempfile
 from PySide6.QtCore import QThread, Signal
-from edition import PROFILE
+from edition import PROFILE, get_config_file_path, subprocess_kwargs
 
 RCLONE_FILTER_ARGS = [
     "--filter", "+ /.notes/**",
@@ -86,6 +86,7 @@ class RcloneReconnectWorker(QThread):
                 capture_output=True,
                 text=True,
                 timeout=180,
+                **subprocess_kwargs(),
             )
             if res.returncode == 0:
                 self.finished_ok.emit(self.remote_name)
@@ -231,7 +232,7 @@ class CloudBackupWorker(QThread):
         self.remote_target = remote_target
 
     def _check_remote_newer_files(self):
-        res = subprocess.run(["rclone", "lsjson", "--recursive", self.remote_target], capture_output=True, text=True, timeout=60)
+        res = subprocess.run(["rclone", "lsjson", "--recursive", self.remote_target], capture_output=True, text=True, timeout=60, **subprocess_kwargs())
         if res.returncode != 0 or not res.stdout.strip():
             return []
         entries = json.loads(res.stdout)
@@ -271,7 +272,7 @@ class CloudBackupWorker(QThread):
         remote_data = None
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp_file = os.path.join(tmpdir, ".project_wordlog.json")
-            dl = subprocess.run(["rclone", "copyto", remote_wl, tmp_file], capture_output=True, text=True, timeout=60)
+            dl = subprocess.run(["rclone", "copyto", remote_wl, tmp_file], capture_output=True, text=True, timeout=60, **subprocess_kwargs())
             if os.path.exists(tmp_file):
                 try:
                     with open(tmp_file, "r", encoding="utf-8", errors="replace") as f:
@@ -286,13 +287,13 @@ class CloudBackupWorker(QThread):
                 with open(local_wl, "w", encoding="utf-8") as f:
                     json.dump(merged, f, indent=2)
             if os.path.exists(local_wl):
-                ul = subprocess.run(["rclone", "copyto", local_wl, remote_wl], capture_output=True, text=True, timeout=60)
+                ul = subprocess.run(["rclone", "copyto", local_wl, remote_wl], capture_output=True, text=True, timeout=60, **subprocess_kwargs())
                 if ul.returncode != 0:
                     raise RuntimeError(ul.stderr.strip() or "Failed to upload merged wordlog")
 
     def _sync_dictionary(self):
         df = PROFILE["dict_filename"]
-        local_dict = os.path.expanduser(f"~/.config/{df}")
+        local_dict = get_config_file_path(df)
         remote_dict = _remote_dict_path(self.remote_target)
 
         local_raw = []
@@ -308,7 +309,7 @@ class CloudBackupWorker(QThread):
         remote_words = []
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp_file = os.path.join(tmpdir, df)
-            dl = subprocess.run(["rclone", "copyto", remote_dict, tmp_file], capture_output=True, text=True, timeout=60)
+            dl = subprocess.run(["rclone", "copyto", remote_dict, tmp_file], capture_output=True, text=True, timeout=60, **subprocess_kwargs())
             if os.path.exists(tmp_file):
                 try:
                     with open(tmp_file, "r", encoding="utf-8", errors="replace") as f:
@@ -326,7 +327,7 @@ class CloudBackupWorker(QThread):
                     json.dump(out_data, f, indent=2)
 
             if merged:
-                ul = subprocess.run(["rclone", "copyto", local_dict, remote_dict], capture_output=True, text=True, timeout=60)
+                ul = subprocess.run(["rclone", "copyto", local_dict, remote_dict], capture_output=True, text=True, timeout=60, **subprocess_kwargs())
                 if ul.returncode != 0:
                     raise RuntimeError(ul.stderr.strip() or "Failed to upload dictionary")
 
@@ -353,7 +354,7 @@ class CloudBackupWorker(QThread):
                 "rclone", "copy", "--update", self.local_folder, self.remote_target,
                 *RCLONE_FILTER_ARGS,
             ]
-            res = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=180, **subprocess_kwargs())
             if res.returncode == 0:
                 try:
                     self._sync_dictionary()
@@ -393,7 +394,7 @@ class RcloneDryRunWorker(QThread):
                 self.local_folder, self.remote_target,
                 *RCLONE_FILTER_ARGS,
             ]
-            res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=60, **subprocess_kwargs())
             if res.returncode != 0:
                 self.failed.emit((res.stderr or res.stdout or "").strip() or "Dry-run failed")
                 return

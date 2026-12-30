@@ -35,11 +35,55 @@ def detect_edition():
     return "personal"
 
 
+def get_config_dir(platform_name=None, env=None):
+    """Return the native per-user configuration directory for Quire."""
+    plat = (platform_name or sys.platform).lower()
+    env_map = os.environ if env is None else env
+    if plat.startswith("win"):
+        base = (env_map.get("APPDATA") or "").strip() or os.path.join(os.path.expanduser("~"), "AppData", "Roaming")
+        return os.path.join(base, "Quire")
+    if plat == "darwin":
+        return os.path.join(os.path.expanduser("~"), "Library", "Application Support", "Quire")
+    xdg = (env_map.get("XDG_CONFIG_HOME") or "").strip()
+    return os.path.expanduser(xdg) if xdg else os.path.expanduser("~/.config")
+
+
+def get_config_file_path(filename, platform_name=None, env=None):
+    """Return the full OS-native path for a Quire config/data file."""
+    return os.path.join(get_config_dir(platform_name=platform_name, env=env), filename)
+
+
+def subprocess_kwargs(platform_name=None):
+    """Return extra subprocess keyword args to suppress console flashes on Windows."""
+    plat = (platform_name or sys.platform).lower()
+    if plat.startswith("win"):
+        return {"creationflags": 0x08000000}
+    return {}
+
+
+def default_serif_font(platform_name=None):
+    """Return an OS-appropriate default serif font family."""
+    plat = (platform_name or sys.platform).lower()
+    if plat.startswith("win") or plat == "darwin":
+        return "Times New Roman"
+    return "Liberation Serif"
+
+
+def default_mono_font(platform_name=None):
+    """Return an OS-appropriate default monospace font family."""
+    plat = (platform_name or sys.platform).lower()
+    if plat.startswith("win"):
+        return "Consolas"
+    if plat == "darwin":
+        return "Menlo"
+    return "Monospace"
+
+
 def migrate_legacy_config_file(target_path, legacy_filename):
     """Copy a legacy ~/.config/scriptorium* file to its Quire path once if missing."""
     if not target_path or not legacy_filename or os.path.exists(target_path):
         return False
-    cfg_dir = os.path.abspath(os.path.expanduser("~/.config"))
+    cfg_dir = os.path.abspath(get_config_dir())
     target_dir = os.path.dirname(os.path.abspath(target_path))
     if target_dir != cfg_dir:
         return False
@@ -158,7 +202,7 @@ def load_personal_overlay():
         os.path.join(os.path.dirname(os.path.abspath(sys.executable)), "personal_overlay.json"),
         os.path.join(getattr(sys, "_MEIPASS", ""), "personal_overlay.json") if getattr(sys, "_MEIPASS", "") else "",
         os.path.join(os.path.dirname(os.path.abspath(__file__)), "personal_overlay.json"),
-        os.path.expanduser("~/.config/quire_personal.json"),
+        get_config_file_path("quire_personal.json"),
     ]
     for fp in candidates:
         if fp and os.path.isfile(fp):

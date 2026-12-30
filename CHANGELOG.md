@@ -8,6 +8,19 @@
 
 ### Minor Changes
 
+## [2.3.0] — 2026-12-31
+
+### Major Changes
+- **Cross-platform Windows & macOS support (`edition.py`, `feature_pack.py`, `updater.py`, `scripts/build_windows.py`, `scripts/build_macos.py`, `.github/workflows/`):** Added OS-native config paths, Windows/macOS Read Aloud TTS (`say` / PowerShell `System.Speech`), silent Windows subprocesses (`CREATE_NO_WINDOW`), OS-appropriate serif/mono font defaults, cross-platform auto-updater asset detection & download flow, multi-resolution `.ico`/`.icns` icon generation, and automated GitHub Actions release builds for Windows (`x86_64`) and macOS (`arm64`) alongside universal Linux bundles.
+
+### Minor Changes
+- **Multi-OS install docs & release audit (`README.md`, `scripts/release_check.py`, `scripts/cut_release.py`):** Added Windows and macOS install/source instructions (including SmartScreen and Gatekeeper guidance for unsigned builds), added a `Cross-Platform Packaging` check to `release_check.py`, and ensured `cut_release.py` rebuilds `quire.plasmoid` automatically after stamping `metadata.json`.
+- **macOS CI build & packaging (`scripts/build_macos.py`, `scripts/generate_icons.py`, `assets/quire-studio.icns`, `.github/workflows/build-macos.yml`):** Extended the icon generator to pack PNG-in-ICNS icons (`16–1024px`), added a public-only macOS `.app` bundle builder (`QuireStudio-macOS-arm64.zip` with `Info.plist` version/HiDPI stamping, personal-file stripping, Qt plugin/translation pruning, `--smoke-test`, and `ditto` archiving), and added a `macos-latest` GitHub Actions workflow publishing to Releases on `v*` tags.
+- **Windows CI build & packaging (`scripts/build_windows.py`, `scripts/generate_icons.py`, `assets/quire-studio.ico`, `.github/workflows/build-windows.yml`):** Added a multi-resolution PNG-in-ICO generator (`16–256px`), a public-only Windows PyInstaller packager (`QuireStudio-Windows-x86_64.zip` with `QuireStudioWidget.exe`, Qt DLL pruning, and `--smoke-test`), and a `windows-latest` GitHub Actions workflow publishing to Releases on `v*` tags.
+- **Cross-platform auto-updater asset detection & download flow (`updater.py`):** Added `detect_os_tag()` and `detect_platform_arch()` so release lookups resolve `-Windows-x86_64.zip` and `-macOS-arm64.zip`/`-x86_64.zip` alongside Linux `.tar.gz`, gated the in-place Bash updater to Linux in `can_self_update()`, and updated `UpdateDialog` on Windows/macOS to open the matching release archive via **Download Windows/macOS Update**.
+- **Cross-platform config & data paths (`edition.py`, `main.py`, `checker.py`, `backup.py`, `bug_reporter.py`, `tracker.py`, `widget.py`):** Added `get_config_dir()` / `get_config_file_path()` resolving to `~/.config` (`XDG_CONFIG_HOME`) on Linux, `%APPDATA%\Quire` on Windows, and `~/Library/Application Support/Quire` on macOS, and updated `bug_reporter._sanitize_paths()` to scrub Windows and macOS home paths alongside Linux.
+- **OS-native TTS, silent Windows subprocesses & font defaults (`edition.py`, `feature_pack.py`, `backup.py`, `exporter.py`, `formatting.py`, `antigrav_bridge.py`, `widget.py`, `main.py`):** Added macOS `say` and Windows PowerShell `System.Speech` backends for Read Aloud, passed `CREATE_NO_WINDOW` (`subprocess_kwargs()`) on Windows to prevent flashing console windows for `rclone`/`pandoc`/`git`/`pdftotext`/TTS/AI CLIs, added OS-appropriate serif/mono font fallbacks (`Times New Roman` / `Consolas` / `Menlo`), and handled `.exe` launch lookup in `widget.py`.
+
 ## [2.2.0] — 2026-12-30
 
 ### Major Changes

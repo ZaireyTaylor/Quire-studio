@@ -12,6 +12,7 @@ import os
 import re
 import subprocess
 import sys
+import zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 VERSION_FILE = os.path.join(ROOT, "VERSION")
@@ -34,6 +35,15 @@ def stamp_json_manifests(ver):
         with open(META_JSON, "w", encoding="utf-8") as f:
             json.dump(meta, f, indent=4)
             f.write("\n")
+
+    plasmoid_src = os.path.join(ROOT, "plasmoid_build")
+    plasmoid_out = os.path.join(ROOT, "quire.plasmoid")
+    if os.path.isdir(plasmoid_src):
+        with zipfile.ZipFile(plasmoid_out, "w", zipfile.ZIP_DEFLATED) as zf:
+            for dp, _, fns in os.walk(plasmoid_src):
+                for fn in sorted(fns):
+                    fp = os.path.join(dp, fn)
+                    zf.write(fp, os.path.relpath(fp, plasmoid_src))
 
     if os.path.isfile(PLUGIN_JSON):
         with open(PLUGIN_JSON, "r", encoding="utf-8") as f:

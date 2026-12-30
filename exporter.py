@@ -12,7 +12,7 @@ from PySide6.QtGui import (
     QTextDocumentFragment, QTextFormat
 )
 from PySide6.QtPrintSupport import QPrintDialog, QPrintPreviewDialog, QPrinter
-from edition import PROFILE, atomic_write_text
+from edition import PROFILE, atomic_write_text, default_serif_font, subprocess_kwargs
 from formatting import DEFAULT_TEXT_STYLES, parse_block, strip_gm_blocks, strip_inline_markers
 from tracker import count_words
 
@@ -61,7 +61,7 @@ PAGE_SIZES = {
 def _build_academic_reference(pandoc_bin, ext, out_path):
     """Create a minimal double-spaced 12pt en-NZ reference doc from Pandoc's built-in template."""
     tmpl_name = "reference.docx" if ext == ".docx" else "reference.odt"
-    res = subprocess.run([pandoc_bin, "--print-default-data-file", tmpl_name], capture_output=True)
+    res = subprocess.run([pandoc_bin, "--print-default-data-file", tmpl_name], capture_output=True, **subprocess_kwargs())
     if res.returncode != 0 or not res.stdout:
         return False
     with zipfile.ZipFile(io.BytesIO(res.stdout), "r") as zin, zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as zout:
@@ -173,8 +173,9 @@ def _replace_mermaid_blocks_with_pngs(md_text, tmp_dir):
 def _build_print_document(md_text, academic_style=False, text_styles=None, book_paragraph_style="gap"):
     styles = text_styles or DEFAULT_TEXT_STYLES
     doc = QTextDocument()
+    serif = default_serif_font()
     if academic_style:
-        base_font = QFont("Liberation Serif", 12)
+        base_font = QFont(serif, 12)
         base_font.setStyleHint(QFont.Serif)
     else:
         b = styles.get("body", DEFAULT_TEXT_STYLES["body"])
@@ -184,7 +185,7 @@ def _build_print_document(md_text, academic_style=False, text_styles=None, book_
     style_fonts = {}
     for key in ("title", "subtitle", "body"):
         if academic_style:
-            f = QFont("Liberation Serif", 12 if key == "body" else (14 if key == "title" else 13))
+            f = QFont(serif, 12 if key == "body" else (14 if key == "title" else 13))
             f.setStyleHint(QFont.Serif)
             f.setBold(key == "title")
             f.setItalic(key == "subtitle")
@@ -420,7 +421,7 @@ def export_markdown_to_doc(
                 cmd.extend(["--metadata", f"title={title}"])
                 if epub_cover_path and os.path.isfile(epub_cover_path):
                     cmd.extend(["--epub-cover-image", epub_cover_path])
-            res = subprocess.run(cmd, capture_output=True, text=True)
+            res = subprocess.run(cmd, capture_output=True, text=True, **subprocess_kwargs())
             if res.returncode != 0:
                 raise RuntimeError(res.stderr or "Pandoc export failed")
         finally:
@@ -649,7 +650,7 @@ def import_document_to_md(src_path, dest_dir=None, media_dir=None, overwrite=Fal
     use_media = bool(media_dir and ext_low in _MEDIA_CAPABLE_EXTS)
     if use_media:
         cmd.append(f"--extract-media={media_dir}")
-    res = subprocess.run(cmd, capture_output=True, text=True)
+    res = subprocess.run(cmd, capture_output=True, text=True, **subprocess_kwargs())
     if res.returncode == 0 and os.path.isfile(md_path):
         if use_media:
             _rewrite_extracted_media_links(md_path, media_dir)
@@ -709,7 +710,7 @@ def extract_pdf_text_to_md(pdf_path, dest_dir=None, overwrite=False):
         pdftotext_bin = shutil.which("pdftotext")
         if not pdftotext_bin:
             raise RuntimeError("Install poppler-utils (pdftotext) or pypdf to extract text from PDFs.")
-        res = subprocess.run([pdftotext_bin, pdf_path, "-"], capture_output=True, text=True)
+        res = subprocess.run([pdftotext_bin, pdf_path, "-"], capture_output=True, text=True, **subprocess_kwargs())
         if res.returncode != 0:
             raise RuntimeError(res.stderr.strip() or "pdftotext failed to read the PDF.")
         raw_text = res.stdout

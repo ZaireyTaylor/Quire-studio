@@ -533,3 +533,70 @@ class TestUITools(QuireWindowTestCase):
             win._maybe_show_mode_tip("journal")
             self.assertIn("journal", win.seen_mode_tips)
             win.close()
+
+    def test_cross_platform_updater_assets_and_dialog(self):
+        from unittest import mock
+        from PySide6.QtCore import QUrl
+        import updater
+
+        self.assertEqual(updater.detect_os_tag("linux"), "Linux")
+        self.assertEqual(updater.detect_os_tag("win32"), "Windows")
+        self.assertEqual(updater.detect_os_tag("darwin"), "macOS")
+
+        self.assertEqual(updater.detect_platform_arch("AMD64", "win32"), "x86_64")
+        self.assertEqual(updater.detect_platform_arch("arm64", "darwin"), "arm64")
+        self.assertEqual(updater.detect_platform_arch("arm64", "linux"), "aarch64")
+
+        with mock.patch("updater.platform.machine", return_value="AMD64"):
+            self.assertTrue(
+                updater.expected_asset_name(platform_name="win32").endswith("-Windows-x86_64.zip")
+            )
+        with mock.patch("updater.platform.machine", return_value="arm64"):
+            self.assertTrue(
+                updater.expected_asset_name(platform_name="darwin").endswith("-macOS-arm64.zip")
+            )
+        with mock.patch("updater.platform.machine", return_value="x86_64"):
+            self.assertTrue(
+                updater.expected_asset_name(platform_name="linux").endswith("-Linux-x86_64.tar.gz")
+            )
+
+        ok_win, msg_win = updater.can_self_update("win32")
+        self.assertFalse(ok_win)
+        self.assertIn("Windows", msg_win)
+
+        ok_mac, msg_mac = updater.can_self_update("darwin")
+        self.assertFalse(ok_mac)
+        self.assertIn("macOS", msg_mac)
+
+        dl_url = "https://github.com/ZaireyTaylor/Quire-studio/releases/download/v2.3.0/QuireStudio-Windows-x86_64.zip"
+        from PySide6.QtWidgets import QWidget
+        parent = QWidget()
+        dlg = None
+        try:
+            dlg = updater.UpdateDialog(
+                parent,
+                "2.2.0",
+                {
+                    "version": "2.3.0",
+                    "body": "Windows build ready.",
+                    "asset_name": "QuireStudio-Windows-x86_64.zip",
+                    "download_url": dl_url,
+                    "html_url": "https://github.com/ZaireyTaylor/Quire-studio/releases/tag/v2.3.0",
+                },
+                platform_name="win32",
+            )
+            self.assertEqual(dlg.btn_install.text(), "Download Windows Update")
+            self.assertTrue(dlg.btn_install.isEnabled())
+            self.assertIn("Windows", dlg.status_lbl.text())
+
+            with (
+                mock.patch("updater.QDesktopServices.openUrl") as open_mock,
+                mock.patch("updater.UpdateDownloadWorker") as worker_mock,
+            ):
+                dlg._start_download()
+                open_mock.assert_called_once_with(QUrl(dl_url))
+                worker_mock.assert_not_called()
+        finally:
+            if dlg is not None:
+                dlg.close()
+            parent.close()

@@ -48,6 +48,16 @@ def github_latest_release_api_url(repo_url):
     return f"https://api.github.com/repos/{owner}/{repo}/releases/latest"
 
 
+def detect_os_tag(platform_name=None):
+    """Return release asset OS tag ('Linux', 'Windows', or 'macOS')."""
+    plat = (platform_name if platform_name is not None else sys.platform).lower()
+    if plat.startswith("win"):
+        return "Windows"
+    if plat == "darwin":
+        return "macOS"
+    return "Linux"
+
+
 def detect_linux_arch(machine=None):
     """Normalize Linux machine architecture names for release assets."""
     raw = (machine or platform.machine() or "").strip().lower()
@@ -58,8 +68,21 @@ def detect_linux_arch(machine=None):
     return raw or "x86_64"
 
 
-def expected_asset_name(arch=None):
-    return f"{PROFILE['binary_name']}-Linux-{arch or detect_linux_arch()}.tar.gz"
+def detect_platform_arch(machine=None, platform_name=None):
+    """Normalize architecture names for the target OS release assets."""
+    raw = (machine or platform.machine() or "").strip().lower()
+    if raw in ("x86_64", "amd64"):
+        return "x86_64"
+    if raw in ("aarch64", "arm64"):
+        return "aarch64" if detect_os_tag(platform_name) == "Linux" else "arm64"
+    return raw or "x86_64"
+
+
+def expected_asset_name(arch=None, platform_name=None):
+    os_tag = detect_os_tag(platform_name)
+    resolved_arch = arch or detect_platform_arch(platform_name=platform_name)
+    ext = "tar.gz" if os_tag == "Linux" else "zip"
+    return f"{PROFILE['binary_name']}-{os_tag}-{resolved_arch}.{ext}"
 
 
 def fetch_latest_release(repo_url, asset_name=None, timeout=6.0):
@@ -148,8 +171,14 @@ def safe_extract_tar_gz(archive_path, dest_dir, expected_binary=None):
     return dest_real
 
 
-def can_self_update():
-    """Return (True, install_dir) only for writable frozen PyInstaller installs."""
+def can_self_update(platform_name=None):
+    """Return (True, install_dir) only for writable frozen Linux PyInstaller installs."""
+    os_tag = detect_os_tag(platform_name)
+    if os_tag != "Linux":
+        return (
+            False,
+            f"Automatic in-place updates are Linux-only — click Download {os_tag} Update or Open on GitHub for the latest {os_tag} build.",
+        )
     if not getattr(sys, "_MEIPASS", None):
         return (False, "Running from source (.venv) — update via git/source or download a release bundle.")
     install_dir = os.path.dirname(os.path.abspath(sys.executable))
@@ -402,7 +431,7 @@ def load_changelog_markdown(is_public=None, base_dir=None):
 
 
 class UpdateDialog(QDialog):
-    def __init__(self, parent, current_version, release_info, on_restart_apply=None):
+    def __init__(self, parent, current_version, release_info, on_restart_apply=None, platform_name=None):
         super().__init__(parent)
         self.setWindowTitle(f"Update Available — {PROFILE['app_name']}")
         self.resize(660, 500)
@@ -410,6 +439,7 @@ class UpdateDialog(QDialog):
         self._on_restart_apply = on_restart_apply
         self._dl_worker = None
         self._extracted_dir = None
+        self._os_tag = detect_os_tag(platform_name)
 
         lay = QVBoxLayout(self)
         hdr = QLabel(
@@ -454,9 +484,16 @@ class UpdateDialog(QDialog):
         self.status_lbl.setWordWrap(True)
         lay.addWidget(self.status_lbl)
 
-        self._can_install, self._install_info = can_self_update()
+        self._can_install, self._install_info = can_self_update(platform_name=platform_name)
         self._has_asset = bool(self.release_info.get("download_url"))
-        if not self._can_install:
+        if self._os_tag != "Linux":
+            if self._has_asset:
+                self.status_lbl.setText(self._install_info)
+            else:
+                self.status_lbl.setText(
+                    f"Release asset '{self.release_info.get('asset_name', '')}' not attached yet — use Open on GitHub."
+                )
+        elif not self._can_install:
             self.status_lbl.setText(self._install_info)
         elif not self._has_asset:
             self.status_lbl.setText(
@@ -464,8 +501,12 @@ class UpdateDialog(QDialog):
             )
 
         btn_row = QHBoxLayout()
-        self.btn_install = QPushButton("Download && Install Update")
-        self.btn_install.setEnabled(self._can_install and self._has_asset)
+        if self._os_tag != "Linux":
+            self.btn_install = QPushButton(f"Download {self._os_tag} Update")
+            self.btn_install.setEnabled(self._has_asset)
+        else:
+            self.btn_install = QPushButton("Download && Install Update")
+            self.btn_install.setEnabled(self._can_install and self._has_asset)
         self.btn_install.clicked.connect(self._start_download)
         self.btn_github = QPushButton("Open on GitHub")
         self.btn_github.clicked.connect(self._open_github)
@@ -482,6 +523,11 @@ class UpdateDialog(QDialog):
         QDesktopServices.openUrl(QUrl(url))
 
     def _start_download(self):
+        if self._os_tag != "Linux":
+            url = self.release_info.get("download_url")
+            if url:
+                QDesktopServices.openUrl(QUrl(url))
+            return
         if self._extracted_dir:
             self._apply_and_restart()
             return

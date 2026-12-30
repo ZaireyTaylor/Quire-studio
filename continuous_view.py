@@ -410,11 +410,6 @@ class _SectionBlock(QFrame):
         self.section_saved.emit(self.rel_p, wc)
         return True
 
-    def set_inline_images_enabled(self, enabled):
-        self._inline_images_enabled = bool(enabled)
-        for blk in self._blocks:
-            blk.set_inline_images_enabled(self._inline_images_enabled)
-
     def apply_theme(self, theme):
         self._theme = dict(theme or {})
         bg_editor = self._theme.get("bg_editor", self._theme.get("bg_panel", "#1e1e2e"))

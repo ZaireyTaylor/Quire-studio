@@ -621,10 +621,10 @@ class ProjectTracker:
 
 if __name__ == "__main__":
     import sys
-    from edition import PROFILE, migrate_legacy_config_file
+    from edition import PROFILE, get_config_file_path, migrate_legacy_config_file
     # Supports both bare invocation and `--main` JSON output for desktop widgets/plasmoid
     _ = "--main" in sys.argv[1:]
-    cfg_p = os.path.expanduser(f"~/.config/{PROFILE['cfg_filename']}")
+    cfg_p = get_config_file_path(PROFILE["cfg_filename"])
     migrate_legacy_config_file(cfg_p, PROFILE["legacy_cfg_filename"])
     try:
         if os.path.exists(cfg_p):
