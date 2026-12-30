@@ -96,7 +96,7 @@ def get_edition_profile(edition=None):
             ),
             "help_uni_heading": "University Assessment Mode (`Mode` Menu)",
             "help_uni_export": "**Academic Export (`Ctrl+E`)**: Generates a 12pt double-spaced `.pdf` or `.docx` with an optional cover page, assessable word count, and References on a new final page.",
-            "repo_url": "https://github.com/Liam-Taylor74/Quire-studio",
+            "repo_url": "https://github.com/ZaireyTaylor/Quire-studio",
             "crash_log_filename": "quire-studio_crash.log",
             "local_bug_log_filename": "quire-studio_bugs.md",
         }
@@ -139,7 +139,7 @@ def get_edition_profile(edition=None):
         ),
         "help_uni_heading": "Massey University Assessment Mode (`Mode` Menu)",
         "help_uni_export": "**Massey Export (`Ctrl+E`)**: Generates a 12pt double-spaced `.pdf` or `.docx` with an automatic Massey cover page, assessable word count, and References on a new final page.",
-        "repo_url": "https://github.com/Liam-Taylor74/Quire-studio",
+        "repo_url": "https://github.com/ZaireyTaylor/Quire-studio",
         "crash_log_filename": "quire_crash.log",
         "local_bug_log_filename": "quire_bugs.md",
     }

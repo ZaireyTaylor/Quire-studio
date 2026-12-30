@@ -23,7 +23,7 @@ Quire Studio adapts its sidebar, notes tabs, stages, and tools to 11 writing mod
 
 ## Installing on Linux
 
-1. Download `QuireStudio-Linux-x86_64.tar.gz` from [Releases](https://github.com/Liam-Taylor74/Quire-studio/releases/latest).
+1. Download `QuireStudio-Linux-x86_64.tar.gz` from [Releases](https://github.com/ZaireyTaylor/Quire-studio/releases/latest).
 2. Extract it anywhere you want to keep the app (for example `~/Apps/`):
    ```sh
    tar -xzf QuireStudio-Linux-x86_64.tar.gz

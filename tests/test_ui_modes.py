@@ -498,8 +498,8 @@ class TestUIModes(QuireWindowTestCase):
         self.assertTrue(updater.is_newer_version("v1.3.0", "1.2.9"))
         self.assertFalse(updater.is_newer_version("1.2.0", "1.2.0"))
         self.assertEqual(
-            updater.github_latest_release_api_url("https://github.com/Liam-Taylor74/Scriptorium.git"),
-            "https://api.github.com/repos/Liam-Taylor74/Scriptorium/releases/latest",
+            updater.github_latest_release_api_url("https://github.com/ZaireyTaylor/Scriptorium.git"),
+            "https://api.github.com/repos/ZaireyTaylor/Scriptorium/releases/latest",
         )
         with tempfile.TemporaryDirectory() as td:
             good_tgz = os.path.join(td, "good.tar.gz")

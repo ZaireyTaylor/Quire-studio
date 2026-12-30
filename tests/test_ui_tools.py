@@ -38,21 +38,21 @@ class TestUITools(QuireWindowTestCase):
 
         # GitHub Issue URL strips .git, includes labels=bug, and truncates oversized bodies
         url = bug_reporter.build_github_issue_url(
-            "https://github.com/Liam-Taylor74/Scriptorium.git",
+            "https://github.com/ZaireyTaylor/Scriptorium.git",
             "Crash on save",
             md_with,
             labels=("bug",),
         )
         parsed = urlparse(url)
         self.assertEqual(parsed.netloc, "github.com")
-        self.assertEqual(parsed.path, "/Liam-Taylor74/Scriptorium/issues/new")
+        self.assertEqual(parsed.path, "/ZaireyTaylor/Scriptorium/issues/new")
         qs = parse_qs(parsed.query)
         self.assertEqual(qs["labels"], ["bug"])
         self.assertEqual(qs["title"], ["Crash on save"])
         self.assertIn("Scroll glitch", qs["body"][0])
 
         long_url = bug_reporter.build_github_issue_url(
-            "https://github.com/Liam-Taylor74/Scriptorium.git",
+            "https://github.com/ZaireyTaylor/Scriptorium.git",
             "Huge log",
             "x" * 20000,
             max_url_len=1200,

@@ -50,7 +50,7 @@
 ## [2.0.0] — 2026-12-24
 
 ### Major Changes
-- **Rebranded Scriptorium → Quire:** Renamed the app, binaries (`QuirePersonal` / `QuireStudio`), widgets (`QuirePersonalWidget` / `QuireStudioWidget`), KDE plasmoid (`org.quire.stats` / `quire.plasmoid`), desktop entries, SVG icons, updater asset names, and GitHub repo URL (`https://github.com/Liam-Taylor74/Quire-studio`). Public edition is branded **Quire Studio**. Added one-time automatic config/dictionary migration from `~/.config/scriptorium*.json` to `~/.config/quire*.json` and kept `SCRIPTORIUM_EDITION` / `ScriptoriumWindow` compatibility aliases.
+- **Rebranded Scriptorium → Quire:** Renamed the app, binaries (`QuirePersonal` / `QuireStudio`), widgets (`QuirePersonalWidget` / `QuireStudioWidget`), KDE plasmoid (`org.quire.stats` / `quire.plasmoid`), desktop entries, SVG icons, updater asset names, and GitHub repo URL (`https://github.com/ZaireyTaylor/Quire-studio`). Public edition is branded **Quire Studio**. Added one-time automatic config/dictionary migration from `~/.config/scriptorium*.json` to `~/.config/quire*.json` and kept `SCRIPTORIUM_EDITION` / `ScriptoriumWindow` compatibility aliases.
 
 ### Minor Changes
 - **Writing days per week goal (`tracker.py`, `dialogs.py`, `main.py`):** Added a unified `GoalsDialog` (`Ctrl+G`) where writers can choose how many days a week (1–7) they plan to write, auto-calculating the weekly goal (`daily × days`) and updating finish-date and assignment due-date pace projections.
