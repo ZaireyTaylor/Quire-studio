@@ -70,7 +70,8 @@ def check_public_isolation():
     data = json.loads(out)
     if not data["is_public"]:
         return False, "edition.IS_PUBLIC is not True under QUIRE_EDITION=public"
-    forbidden = ("massey", "sardinia", "spotify", "/home/zaireyt", "cachyos", "bazzite", "gdrive:")
+    home_dir = os.path.expanduser("~").lower()
+    forbidden = ("massey", "sardinia", "spotify", home_dir, "cachyos", "bazzite", "gdrive:")
     leaks = []
     for k, v in data["profile"].items():
         if isinstance(v, str) and any(w in v.lower() for w in forbidden):
