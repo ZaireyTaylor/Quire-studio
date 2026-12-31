@@ -71,10 +71,15 @@ jobs:
             QuireStudio-Linux-${{ matrix.arch }}.tar.gz
             QuireStudio-Linux-${{ matrix.arch }}.AppImage
 
+      - name: Extract public release notes
+        if: startsWith(github.ref, 'refs/tags/v') && matrix.arch == 'x86_64'
+        run: python3 scripts/extract_release_notes.py "${GITHUB_REF_NAME}" --out release_notes.md
+
       - name: Publish GitHub Release assets
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          body_path: ${{ matrix.arch == 'x86_64' && 'release_notes.md' || '' }}
           files: |
             QuireStudio-Linux-${{ matrix.arch }}.tar.gz
             QuireStudio-Linux-${{ matrix.arch }}.AppImage
