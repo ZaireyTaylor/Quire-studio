@@ -406,7 +406,7 @@ def format_reference_entry(
 
 def render_markdown_preview_html(
     text, root_folder="", theme=None, font_family="Georgia, serif", font_size="13pt",
-    padding="12px 18px", existing_pages=None, include_toc=False,
+    padding="12px 18px", existing_pages=None, include_toc=False, enable_dice_links=False,
 ):
     """Render Markdown to clean themed HTML for Reading / Preview Mode (QTextBrowser)."""
     import html as _html
@@ -483,6 +483,21 @@ def render_markdown_preview_html(
         s = re.sub(r"\*\*([^*\n]+)\*\*", r"<b>\1</b>", s)
         s = re.sub(r"(?<!\*)\*([^*\n]+)\*(?!\*)", r"<i>\1</i>", s)
         s = re.sub(r"~~([^~\n]+)~~", r"<s>\1</s>", s)
+        if enable_dice_links:
+            _dice_re = re.compile(
+                r"(?<![A-Za-z0-9_/])(\d{1,2}d(?:\d{1,3}|[fF])!?(?:(?:kh|kl)\d+)?(?:[+-]\d{1,3})?)(?![A-Za-z0-9_])"
+            )
+            parts = re.split(r"(<[^>]+>)", s)
+            for idx_p in range(0, len(parts), 2):
+                parts[idx_p] = _dice_re.sub(
+                    lambda m: (
+                        f"<a href='dice:{_quote(m.group(1))}' "
+                        f"style='color:{accent}; text-decoration:underline; font-weight:bold;' "
+                        f"title='Click to roll {m.group(1)}'>{m.group(1)}</a>"
+                    ),
+                    parts[idx_p],
+                )
+            s = "".join(parts)
         for i, tok in enumerate(img_tokens):
             s = s.replace(f"\x00IMG{i}\x00", tok)
         for i, tok in enumerate(code_tokens):

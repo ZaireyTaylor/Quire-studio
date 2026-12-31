@@ -298,6 +298,7 @@ class SpotifyMiniBar(QFrame):
         self._icon_color = "#cdd6f4"
         self._accent_color = "#89b4fa"
         self._last_state = None
+        self._compact_mode = False
 
         self.setObjectName("SpotifyMiniBar")
         self.setFixedHeight(24)
@@ -396,6 +397,16 @@ class SpotifyMiniBar(QFrame):
                 self._poll_timer.start()
             self.poll_now()
 
+    def set_compact_mode(self, compact):
+        self._compact_mode = bool(compact)
+        self.track_lbl.setVisible(not self._compact_mode)
+        if self._compact_mode:
+            self.vol_slider.setVisible(False)
+            self.mute_btn.setVisible(False)
+        elif self._last_state and self._last_state.get("volume") is not None:
+            self.vol_slider.setVisible(True)
+            self.mute_btn.setVisible(True)
+
     def shutdown(self):
         self._poll_timer.stop()
         self._vol_timer.stop()
@@ -439,7 +450,7 @@ class SpotifyMiniBar(QFrame):
         tip_lines.append(f"Status: {status} (click to Play/Pause)")
         self.track_lbl.setToolTip("\n".join(tip_lines))
 
-        if vol is not None:
+        if vol is not None and not getattr(self, "_compact_mode", False):
             pct = int(round(max(0.0, min(1.0, float(vol))) * 100))
             self._is_muted = (pct == 0)
             if pct > 0:

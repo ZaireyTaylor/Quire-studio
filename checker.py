@@ -571,6 +571,8 @@ class SpellHighlighter(QSyntaxHighlighter):
     def __init__(self, parent, text_styles=None, muted_color="#6c7086", bg_color="#1e1e2e"):
         super().__init__(parent)
         self.enabled = True
+        self.delayed_mode = False
+        self.active_block_num = -1
         self.text_styles = text_styles or DEFAULT_TEXT_STYLES
         self.muted_color = muted_color
         self.bg_color = bg_color or "#1e1e2e"
@@ -727,7 +729,8 @@ class SpellHighlighter(QSyntaxHighlighter):
             if not any(cs < me and ce > ms for ms, me, _in in marker_spans):
                 self.setFormat(cs, ce - cs, self._code_fmt)
 
-        if self.enabled and _SPELL and inner:
+        skip_spell_active = self.delayed_mode and (self.currentBlock().blockNumber() == self.active_block_num)
+        if self.enabled and _SPELL and inner and not skip_spell_active:
             for m in _WORD_RE.finditer(inner):
                 w_start = pre_len + m.start()
                 w_end = pre_len + m.end()

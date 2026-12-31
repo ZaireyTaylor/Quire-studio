@@ -122,7 +122,7 @@ class CorkboardWidget(QWidget):
                 if wc is None:
                     try:
                         with open(full_p, "r", encoding="utf-8", errors="replace") as f:
-                            wc = count_words(f.read(), exclude_references=(self._app_mode == "uni"), exclude_cover=(self._app_mode == "uni"))
+                            wc = count_words(f.read(), exclude_references=(self._app_mode in ("uni", "research")), exclude_cover=(self._app_mode in ("uni", "research")))
                     except OSError:
                         wc = 0
                 syn = self._tracker.get_synopsis(rel_p)

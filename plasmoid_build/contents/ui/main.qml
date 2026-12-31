@@ -53,7 +53,20 @@ PlasmoidItem {
             PlasmaComponents.Label { text: "Book: " + (root.stats.book_total || 0) + " / " + (root.stats.book_goal || 100000) + " (" + Number(root.stats.book_pct || 0).toFixed(1) + "%)" }
             PlasmaComponents.ProgressBar { Layout.fillWidth: true; from: 0; to: 100; value: root.stats.book_pct || 0 }
 
-            PlasmaComponents.Label { opacity: 0.75; font.pointSize: 9; text: "Week: " + (root.stats.week_words || 0) + " / " + (root.stats.weekly_goal || 2500) + (root.stats.est_date_actual ? "  •  Est: " + root.stats.est_date_actual : "") }
+            PlasmaComponents.Label { opacity: 0.75; font.pointSize: 9; text: "Week: " + (root.stats.week_words || 0) + " / " + (root.stats.weekly_goal || 2500) + (root.stats.days_written_this_month ? "  •  " + root.stats.days_written_this_month + "d this mo" : "") + (root.stats.est_date_actual ? "  •  Est: " + root.stats.est_date_actual : "") }
+
+            PlasmaComponents.Button {
+                Layout.fillWidth: true
+                visible: !!(root.stats.breadcrumb_next)
+                text: "Next: " + (root.stats.breadcrumb_next || "")
+                onClicked: {
+                    var rel = (root.stats.breadcrumb_rel || "").replace(/'/g, "'\\''")
+                    var fld = (root.stats.project_folder || "").replace(/'/g, "'\\''")
+                    var ln = Number(root.stats.breadcrumb_line || 1)
+                    var extra = rel ? (" '" + fld + "' --open '" + rel + "' --line " + ln) : ""
+                    runner.connectSource("/bin/sh -c 'APP_DIR=\"$(cat \"$HOME/.config/quire_path\" 2>/dev/null || cat \"$HOME/.config/scriptorium_path\" 2>/dev/null || echo \"$HOME/Apps/Scriptorium\")\"; if [ -x \"$APP_DIR/QuirePersonal\" ]; then \"$APP_DIR/QuirePersonal\"" + extra + " & else python3 \"$APP_DIR/main.py\"" + extra + " & fi'")
+                }
+            }
         }
     }
 }

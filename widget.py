@@ -7,7 +7,7 @@ from PySide6.QtGui import QFont, QIcon
 from PySide6.QtWidgets import (
     QApplication, QHBoxLayout, QLabel, QProgressBar, QPushButton, QVBoxLayout, QWidget
 )
-from edition import PROFILE, atomic_write_json, get_config_file_path, migrate_legacy_config_file, subprocess_kwargs
+from edition import IS_PUBLIC, PROFILE, atomic_write_json, get_config_file_path, migrate_legacy_config_file, subprocess_kwargs
 from tracker import ProjectTracker, format_duration
 from themes import THEMES
 
@@ -75,6 +75,17 @@ class StatsWidget(QWidget):
         self.meta_lbl.setFont(QFont("Sans", 9))
         layout.addWidget(self.meta_lbl)
 
+        self._active_breadcrumb = None
+        self.cue_btn = None
+        if not IS_PUBLIC:
+            self.cue_btn = QPushButton("")
+            self.cue_btn.setFlat(True)
+            self.cue_btn.setCursor(Qt.PointingHandCursor)
+            self.cue_btn.setStyleSheet("text-align: left; font-size: 9pt; padding: 2px 4px;")
+            self.cue_btn.setVisible(False)
+            self.cue_btn.clicked.connect(lambda: self.launch_app(use_breadcrumb=True))
+            layout.addWidget(self.cue_btn)
+
         cfg = self._load_cfg()
         if "widget_x" in cfg and "widget_y" in cfg:
             self.move(int(cfg["widget_x"]), int(cfg["widget_y"]))
@@ -139,17 +150,35 @@ class StatsWidget(QWidget):
 
             est = f"  •  Est: {s['est_date_actual']}" if s.get("est_date_actual") else ""
             self.meta_lbl.setText(f"Week: {s['week_words']:,} / {s['weekly_goal']:,}{est}")
+            if self.cue_btn is not None:
+                from focus_tools import get_active_project_breadcrumb
+                bc = get_active_project_breadcrumb(folder)
+                self._active_breadcrumb = {"folder": folder, **bc} if bc else None
+                if bc:
+                    tip = bc.get("when_where", "")
+                    txt = f"Next: {bc['next_step']}"
+                    self.cue_btn.setText(txt[:48] + ("…" if len(txt) > 48 else ""))
+                    self.cue_btn.setToolTip(f"{txt}\nCue: {tip}" if tip else txt)
+                    self.cue_btn.setVisible(True)
+                else:
+                    self.cue_btn.setVisible(False)
         except Exception as e:
             self.meta_lbl.setText(str(e)[:45])
 
-    def launch_app(self):
+    def launch_app(self, use_breadcrumb=False):
         base = os.path.dirname(os.path.abspath(sys.argv[0]))
         bin_name = PROFILE["binary_name"] + (".exe" if sys.platform.startswith("win") else "")
         bundled = os.path.join(base, bin_name)
-        if os.path.isfile(bundled):
-            subprocess.Popen([bundled], **subprocess_kwargs())
-        else:
-            subprocess.Popen([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "main.py")], **subprocess_kwargs())
+        cmd = [bundled] if os.path.isfile(bundled) else [
+            sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "main.py")
+        ]
+        if use_breadcrumb and self._active_breadcrumb:
+            cmd.extend([
+                self._active_breadcrumb["folder"],
+                "--open", self._active_breadcrumb["rel_path"],
+                "--line", str(int(self._active_breadcrumb.get("line", 1) or 1)),
+            ])
+        subprocess.Popen(cmd, **subprocess_kwargs())
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:

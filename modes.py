@@ -9,6 +9,7 @@ MODE_ORDER = (
 )
 CORE_MODES = ("book", "uni")
 EXTRA_MODES = tuple(m for m in MODE_ORDER if m not in CORE_MODES)
+ACADEMIC_MODES = ("uni", "research")
 
 _APP = PROFILE["app_name"]
 
@@ -382,173 +383,163 @@ MODE_DESCRIPTIONS = {
 }
 
 MODE_GUIDES = {
-    "book": """# Novel / Book Writing Mode — Guide
+    "book": """# Novel / Book Writing Mode
 
-## Best For
-Full-length novels, novellas, serials, and multi-arc fiction.
+Good for novels, novellas, serials, and multi-arc fiction.
 
-## Quick Start
-1. Open or create a novel folder (`Project → Open Book Folder...` or Welcome screen **New Novel...**).
-2. Create Arc folders (`Arc 1`, `Arc 2`, ...) and add chapters with **+ Chapter**.
-3. Use **Worldbuilding** tabs (*Characters*, *Timeline*, *Locations & Lore*, *General*) to store reference notes excluded from book word counts.
+## Getting Started
+1. Open or create a novel folder from **Project > Open Book Folder...** or the Welcome screen.
+2. Add Arc folders (`Arc 1`, `Arc 2`, ...) and create chapters with **+ Chapter**.
+3. Put character sheets, lore, and outlines in the **Worldbuilding** tabs. They don't count toward book word totals.
 
-## Key Tools
-- **Paragraph Styles:** Defaults to *Paragraph Gap* (clear gap on Enter). Switch to *First-Line Indent* in `Aa Styles` or `Preferences`.
-- **Story Timeline (`Ctrl+Shift+T`):** Track where characters are across timepoints and assign **multiple chapters** to any timepoint.
-- **Snapshots & Bulk Replace:** Right-click any chapter → *Snapshots...* to compare diffs or restore drafts. Bulk Find & Replace (`Ctrl+Shift+F`) snapshots automatically.
-- **Proofreading:** `Shift+F7` interactive Spellcheck Walkthrough, `F7` prose/tense/craft check, or AI Deep Review (auto-detects local AI CLIs or builds a copy-paste prompt for a single chapter, Arc, or full book).
-- **Markers, Links & #Tags:** Use `[[TODO: ...]]`, `[[CHECK: ...]]`, or `[[NOTE: ...]]` inline (highlighted, excluded from word counts, auto-stripped on export, browsable via `Ctrl+Shift+M`). Link scenes/notes with `[[Wiki-Links]]` (`Ctrl+Click` to open in Split View) and `#tags` (**Write → Backlinks & #Tags...**).
-- **Export (`Ctrl+E`):** A5 paperback PDF, `.docx`, `.odt`, `.epub`, or `.md`.
+## Useful Tools
+- Switch between *Paragraph Gap* and *First-Line Indent* in `Aa Styles` or Preferences.
+- **Story Timeline (`Ctrl+Shift+T`)** tracks who is where across timepoints, with multiple chapters per beat.
+- Right-click any chapter for **Snapshots...** to diff or restore earlier drafts. Bulk Find & Replace (`Ctrl+Shift+F`) snapshots first.
+- Use **View > Continuous Multi-File View** to edit several chapters in one scroll. Paste screenshots straight in and they'll save to `images/`.
+- `Shift+F7` walks through misspellings, `F7` checks tense/prose, and `Ctrl+Shift+A` builds a review prompt.
+- Inline markers like `[[TODO: ...]]` stay out of word counts and exports (`Ctrl+Shift+M` lists them all). Link notes with `[[Wiki-Links]]` and `#tags`.
+- Export (`Ctrl+E`) to A5 PDF, `.docx`, `.odt`, `.epub`, or `.md`.
 """,
-    "uni": """# University Assessment Mode — Guide
+    "uni": """# University Assessment Mode
 
-## Best For
-Essays, reports, reflective journals, and weekly lecture notes.
+Good for essays, reports, reflections, and weekly lecture notes.
 
-## Quick Start
-1. Open your coursework folder (organize subfolders by course code or paper).
-2. Keep essays as assessments and store class notes in a `Lecture Notes/` folder (or right-click → *Mark as Lecture Note*). Lecture notes are automatically excluded from assessment word totals and exports.
-3. Select an assessment and set its word cap & due date under **Goals → Set Assignment Word Cap & Due Date...**.
+## Getting Started
+1. Open your coursework folder with subfolders per course or paper.
+2. Put class notes in a `Lecture Notes/` folder (or right-click > *Mark as Lecture Note*). They stay out of assessment word totals and exports.
+3. Set each assignment's word cap and due date under **Goals > Set Assignment Word Cap & Due Date...**.
 
-## Key Tools
-- **±10% Safe-Zone Meter:** Bottom bar turns **green** inside 90%–110% of your word cap, **amber** inside the +10% buffer, and **red** above +10%, plus live *words/day needed*.
-- **APA 7th Helpers:** Use the bottom notes bar or **Write → Academic** for `+ APA In-Text Cite`, `Sort References A–Z`, and **Source Library** (`Ctrl+Shift+R`, now with **Import BibTeX...**).
-- **Word-Count Exclusions:** Leading cover pages and trailing `## References` sections are automatically excluded from assessable counts.
-- **Export (`Ctrl+E`):** 12pt double-spaced A4 `.pdf` or `.docx` with optional institution cover page and References on a final page.
+## Useful Tools
+- The bottom bar turns green inside 90%–110% of your word cap, amber in the +10% buffer, and red over +10%, plus *words/day needed*.
+- **Write > Academic** and the bottom notes bar give you APA in-text cites, A–Z reference sorting, and the Source Library (`Ctrl+Shift+R`, with BibTeX import).
+- Leading cover pages and trailing `## References` sections are left out of assessable word counts.
+- Export (`Ctrl+E`) to 12pt double-spaced A4 `.pdf` or `.docx` with an optional cover page and references page.
 """,
-    "campaign": """# TTRPG Campaign Mode — Guide
+    "campaign": """# TTRPG Campaign Mode
 
-## Best For
-Running tabletop RPGs (5e, PF2e, Call of Cthulhu, Blades in the Dark, PbtA, indie systems).
+Good for running 5e, PF2e, Call of Cthulhu, Blades, PbtA, and indie games.
 
-## Quick Start
-1. Create a campaign folder with Arc/Region subfolders and add sessions with **+ Session**.
-2. Use the top **Date / Recap** strip to track the in-world day (`-1d` / `+1d`) and your *"Previously on..."* recap.
-3. Open **GM Tools** (`Ctrl+Shift+G`) for the modeless toolkit alongside your session notes.
+## Getting Started
+1. Make a campaign folder with Arc or Region subfolders and add sessions with **+ Session**.
+2. Use the top Date / Recap strip to track the in-world day (`-1d` / `+1d`) and your recap.
+3. Press **Ctrl+Shift+G** for the GM Toolkit alongside your notes.
 
-## Key Tools
-- **GM Toolkit:** Dice roller (`1d20+5`, `2d20kh1`, `2d20kl1`, `1d100`, `4d6kh3`, `1d10!`), random table roller, Combat/Initiative/HP tracker, Party passive-stat sheet, and interactive 4/6/8-step Progress Clocks.
-- **Clickable `[[Wiki-Links]]`:** Write `[[Lyra]]` or `[[Tavern]]` and **Ctrl+Click** to open matching files/notes in Split View (`Ctrl+\\`).
-- **GM Secrets & Player Handouts:** Wrap traps/DCs/twists in `[[GM: ...]]` or `[[SECRET: ...]]` (highlighted purple). Tick **Player Handout** in Export Studio (`Ctrl+E`) to strip secrets cleanly.
-- **Read-Aloud Boxes:** Start lines with `> ` for warm-tinted read-aloud text in the editor and boxed cream callouts in PDF/Print exports.
-- **Maps & Templates:** Select `.png`/`.jpg`/`.webp`/`.svg` files in Split View (`Ctrl+\\`) with zoom controls. Insert prep cards under **Write → Campaign (GM) → Insert Template**.
+## Useful Tools
+- In **Play Mode (`Ctrl+Shift+V`)**, dice like `1d20+5` or `4dF` turn into clickable links that roll and log automatically. Click `[[Wiki-Links]]` to jump between notes with Back/Forward, auto-TOC, backlinks, and clickable `- [ ]` checkboxes.
+- Wrap hidden details in `[[GM: ...]]` or `[[SECRET: ...]]`. **Player View** hides them on screen, **Copy Handout** copies a clean version to your clipboard, and Export Studio's **Player Handout** option strips them from files.
+- The GM Toolkit has `kh`/`kl`/exploding/`4dF` dice, **+ Pin** custom buttons, **Insert Result**, and random table scanning for either the current doc or the whole campaign.
+- Combat tracker includes **Load Party**, **Duplicate**, **Roll Init**, **From Statblock**, quick Damage/Heal (Temp HP first, auto-marks `Downed` at 0), condition toggles, party stats, and progress clocks.
+- Lines starting with `> ` show as read-aloud boxes. Open maps (`.png`/`.jpg`/`.webp`/`.svg`) in Split View (`Ctrl+\\`). Templates live under **Write > Campaign (GM) > Insert Template**.
 """,
-    "journal": """# Daily Journal Mode — Guide
+    "journal": """# Daily Journal Mode
 
-## Best For
-Daily reflections, gratitude logs, morning pages, and commonplace notes.
+Good for daily reflections, gratitude logs, morning pages, and commonplace notes.
 
-## Quick Start
+## Getting Started
 1. Open or create a journal folder.
-2. Click **+ Today** to automatically create/open `YYYY-MM/YYYY-MM-DD.md` stamped with today's date.
-3. Track consistency with the live **Streak** counter in the bottom bar and the 12-week calendar heatmap (`Ctrl+H`).
+2. Click **+ Today** to open or create `YYYY-MM/YYYY-MM-DD.md` with today's date.
+3. Check the bottom bar for your streak and press `Ctrl+H` for the 12-week heatmap.
 
-## Key Tools
-- **Commonplace Tabs:** Store *Highlights*, *Ideas*, *Quotes*, and *Goals* separately from your daily entries.
-- **Tags / Stages:** Mark entries as *Reflection*, *Gratitude*, *Idea*, *Milestone*, or *Pinned* using the clickable stage pill in the top banner.
-- **Search & Filter:** Use the sidebar filter box (`Filter chapters...`) to jump by date or tag.
+## Useful Tools
+- Use the Commonplace tabs (*Highlights*, *Ideas*, *Quotes*, *Goals*) for notes separate from daily entries.
+- Click the banner stage pill to tag entries as *Reflection*, *Gratitude*, *Idea*, *Milestone*, or *Pinned*.
+- Filter entries in the sidebar by date or tag.
 """,
-    "screenplay": """# Screenwriting / Playwriting Mode — Guide
+    "screenplay": """# Screenwriting / Playwriting Mode
 
-## Best For
-Feature scripts, TV pilots, short films, audio dramas, and stage plays.
+Good for feature scripts, pilots, shorts, audio dramas, and stage plays.
 
-## Quick Start
-1. Create Act/Sequence folders (`Act 1`, `Act 2`, `Act 3`) and add scenes with **+ Scene**.
-2. Start scene headings with `INT.`, `EXT.`, or `INT./EXT.` — they automatically highlight bold in the editor.
+## Getting Started
+1. Add Act folders (`Act 1`, `Act 2`, `Act 3`) and scenes with **+ Scene**.
+2. Start scene headings with `INT.`, `EXT.`, or `INT./EXT.` so they bold automatically.
 
-## Key Tools
-- **Runtime Estimate:** The bottom bar calculates approximate screen time at **~220 words / 1 page per minute** for both the current scene and the full script.
-- **Beat Sheet & Script Bible:** Keep character voices, beat sheets, locations, and stray dialogue lines in the right-hand drawer.
-- **Script Element Snippets:** Use **Write → Screenplay** to insert scene headings, character + dialogue blocks, parentheticals, and `CUT TO:` transitions.
-- **Pass Tracking:** Move scenes through `Outline → First Pass → Polish → Locked` via the banner stage pill.
-- **Story Timeline (`Ctrl+Shift+T`):** Track character locations across scenes and assign multiple scenes to the same story beat.
+## Useful Tools
+- The bottom bar estimates runtime at roughly 220 words per minute/page for the current scene and the full script.
+- Keep characters, beat sheets, locations, and dialogue snippets in the right drawer.
+- **Write > Screenplay** inserts headings, character/dialogue blocks, parentheticals, and `CUT TO:` transitions.
+- Track scenes through `Outline > First Pass > Polish > Locked`, and use **Story Timeline (`Ctrl+Shift+T`)** to track character positions.
 """,
-    "short_story": """# Short Story / Anthology Mode — Guide
+    "short_story": """# Short Story / Anthology Mode
 
-## Best For
-Standalone short fiction, flash fiction, magazine/contest submissions, and themed anthologies.
+Good for short fiction, flash fiction, submissions, and anthologies.
 
-## Quick Start
-1. Group stories into anthology/theme folders and create standalone pieces with **+ Story**.
-2. Set a submission word limit and deadline under **Goals → Set Assignment Word Cap & Due Date...**.
+## Getting Started
+1. Group stories into anthology or theme folders and create drafts with **+ Story**.
+2. Set a market word limit and deadline under **Goals > Set Assignment Word Cap & Due Date...**.
 
-## Key Tools
-- **Submission Safe-Zone Meter:** When a story has a word cap, the bottom bar turns **green** inside 90%–110%, **amber** in the +10% buffer, and **red** if you exceed the market limit.
-- **Submissions Tracker:** Open **Write → Short Story → Submissions Tracker...** to track markets, dates sent, status, and notes.
-- **Anthology & Single-Story Export (`Ctrl+E`):** Export one story for submission or compile an entire collection into `.epub`, `.pdf`, or `.docx`.
+## Useful Tools
+- The bottom bar turns green inside 90%–110% of the cap, amber in the +10% buffer, and red over the limit.
+- **Write > Short Story > Submissions Tracker...** logs markets, dates sent, status, and notes.
+- Export (`Ctrl+E`) a single story or compile a whole folder into `.epub`, `.pdf`, or `.docx`.
 """,
-    "research": """# Research / Thesis Mode — Guide
+    "research": """# Research / Thesis Mode
 
-## Best For
-Honours/Masters theses, dissertations, literature reviews, and long-form non-fiction papers.
+Good for theses, dissertations, lit reviews, and long papers.
 
-## Quick Start
-1. Organize chapters/sections into folders (`01 Intro`, `02 Lit Review`, `03 Methodology`, ...).
-2. Store structured quotes, page numbers, and APA 7th metadata in **Write → Academic → Lecture Notes & Source Library** (`Ctrl+Shift+R`).
+## Getting Started
+1. Put chapters or sections in folders (`01 Intro`, `02 Lit Review`, `03 Methodology`).
+2. Save quotes, page numbers, and citation metadata in **Write > Academic > Lecture Notes & Source Library** (`Ctrl+Shift+R`).
 
-## Key Tools
-- **Cross-File `[[Wiki-Links]]`:** Link sections or concepts with `[[Concept]]` and **Ctrl+Click** to open side-by-side in Split View (`Ctrl+\\`).
-- **Word Caps & Deadlines:** Assign targets per section or chapter; trailing `## References` and cover pages are automatically excluded from assessable counts.
-- **Academic Tone Check (`F7`):** Flags contractions and informal phrasing.
+## Useful Tools
+- Set section word caps and due dates under **Goals**. The bottom bar turns green inside 90%–110%, amber in the +10% buffer, and red over +10%, with *words/day needed*.
+- Trailing `## References` and cover pages don't count toward word totals. Inserting from the Source Library / APA helper appends formatted entries to your **References** tab and bundles them on export.
+- Export (`Ctrl+E`) and print use A4 double-spaced formatting.
+- Link concepts with `[[Wiki-Links]]` (`Ctrl+Click` opens in Split View). `F7` flags contractions and informal phrasing.
 """,
-    "poetry": """# Poetry / Lyric Mode — Guide
+    "poetry": """# Poetry / Lyric Mode
 
-## Best For
-Poems, chapbooks, spoken word, and songwriting / lyrics.
+Good for poems, chapbooks, spoken word, and lyrics.
 
-## Quick Start
-1. Create chapbook/album folders and add pieces with **+ Poem**.
-2. Write freely using line breaks and blank lines between stanzas.
+## Getting Started
+1. Make chapbook or album folders and add pieces with **+ Poem**.
+2. Use single line breaks for lines and blank lines between stanzas.
 
-## Key Tools
-- **Live Verse Metrics:** Bottom bar displays **Words**, **Lines**, **Stanzas**, and estimated **Syllables** (`~X syl`) in real time. Open **Write → Poetry → Line-by-Line Syllable Breakdown...** for per-line counts.
-- **Imagery & Rhyme Bank:** Use the right-hand drawer (*Images*, *Rhyme Bank*, *Phrases*, *Themes*) to collect lines and rhymes without cluttering the poem.
-- **Alignment Controls:** Center or right-align lines directly from the top format bar, preserved in Markdown and PDF/ODT exports.
+## Useful Tools
+- The bottom bar counts words, lines, stanzas, and estimated syllables (`~X syl`). **Write > Poetry > Line-by-Line Syllable Breakdown...** shows counts per line.
+- Keep *Images*, *Rhyme Bank*, *Phrases*, and *Themes* in the right drawer.
+- Center or right-align lines from the format bar; alignment carries over to PDF/ODT exports.
 """,
-    "blog": """# Blog / Newsletter Mode — Guide
+    "blog": """# Blog / Newsletter Mode
 
-## Best For
-Newsletters, essays, dev logs, Substack/Ghost drafts, and content series.
+Good for newsletters, essays, dev logs, Substack/Ghost drafts, and series.
 
-## Quick Start
-1. Organize posts into series/topic folders and create drafts with **+ Post**.
-2. Track progress through `Pitch → Drafting → Scheduled → Published`.
+## Getting Started
+1. Organize posts into series or topic folders and create drafts with **+ Post**.
+2. Move posts through `Pitch > Drafting > Scheduled > Published`.
 
-## Key Tools
-- **Reading Time & Readability:** Bottom bar shows estimated **reading time** (`~X min read`) and live **Flesch-Kincaid Grade** level so you can tune clarity for your audience.
-- **Editorial Brief Drawer:** Track *Audience*, *Schedule*, *Links & SEO*, and reusable *Snippets*.
-- **Clean Export & Publishing:** Use **Write → Blog / Newsletter → Insert YAML Frontmatter** and **Copy as Clean HTML** (strips `[[TODO: ...]]` markers) for Substack, Ghost, or WordPress.
+## Useful Tools
+- The bottom bar shows reading time (`~X min read`) and Flesch-Kincaid grade level.
+- Keep *Audience*, *Schedule*, *Links & SEO*, and *Snippets* in the right drawer.
+- **Write > Blog / Newsletter > Insert YAML Frontmatter** adds header metadata. **Copy as Clean HTML** strips `[[TODO: ...]]` markers for pasting into Substack, Ghost, or WordPress.
 """,
-    "wiki": """# Knowledge Base / Wiki Mode — Guide
+    "wiki": """# Knowledge Base / Wiki Mode
 
-## Best For
-Personal wikis, study hubs, recipes, hobby logs, and Zettelkasten note vaults.
+Good for personal wikis, study hubs, recipes, hobby notes, and vaults.
 
-## Quick Start
+## Getting Started
 1. Group notes into Topic folders and add pages with **+ Page**.
-2. Connect ideas inline using `[[Page Name]]`.
+2. Link notes with `[[Page Name]]`.
 
-## Key Tools
-- **Browse Wiki (Use Mode, `Ctrl+Shift+V`):** Flip between Markdown editing and a dedicated wiki reader with **← Back**, **→ Forward** (`Alt+Left` / `Alt+Right`), **Home**, breadcrumb path & maturity stage, **Search Vault**, and **Edit Page**. Click any `[[Wiki-Link]]` to navigate in-place, click a missing link to create the page on the spot, and jump via clickable **Backlinks** and **`#Tags`** footers.
-- **Zero Word-Goal Pressure:** The bottom bar focuses on **Page words**, **Backlinks**, and total **Vault pages** instead of daily quotas.
-- **Backlinks & #Tags Browser:** Open **Write → Backlinks & #Tags...** to jump to every file linking back to this page or browse all `#tags` across the vault.
-- **Page Maturity Stages:** Label notes as `Stub → Growing → Evergreen → Archived`.
-- **Note:** Story Timeline is hidden in Wiki Mode so the workspace stays focused on connected notes.
+## Useful Tools
+- **Browse Wiki (`Ctrl+Shift+V`)** opens a clean reader with Back/Forward (`Alt+Left` / `Alt+Right` or mouse buttons), Home, clickable folder breadcrumbs, **Outline**, an automatic **On This Page** table of contents (3+ headings), and **Search Vault**. It hides the Notes drawer and shrinks the sidebar to `EXPLORE` until you switch back to editing.
+- Click any `[[Wiki-Link]]` to navigate, click a missing `[[Link]]+` to create that page, toggle `- [ ]` checkboxes directly, and use `> [!NOTE]` / `TIP` / `IMPORTANT` / `WARNING` / `CAUTION` callouts or `mermaid` flowcharts.
+- The bottom bar tracks page words, backlinks, and total vault pages with no daily quota pressure.
+- **Write > Backlinks & #Tags...** lists incoming links and tags across the vault.
+- Stages follow `Stub > Growing > Evergreen > Archived`.
 """,
-    "narrative": """# Comic / Game Narrative Mode — Guide
+    "narrative": """# Comic / Game Narrative Mode
 
-## Best For
-Comics, graphic novels, visual novels, interactive fiction, and game dialogue/quest scripts.
+Good for comics, visual novels, interactive fiction, and game dialogue.
 
-## Quick Start
-1. Group scripts into Issue, Act, or Quest folders and add pages/nodes with **+ Node**.
-2. Mark branching options with `[[CHOICE: Text]]` (highlighted teal) and format speaker cues as `CHARACTER: Line`.
+## Getting Started
+1. Put scripts into Issue, Act, or Quest folders and add pages/nodes with **+ Node**.
+2. Write branching choices as `[[CHOICE: Text]]` and speaker lines as `CHARACTER: Line`.
 
-## Key Tools
-- **Live Node Metrics:** Bottom bar counts **Words**, **Choices** (`[[CHOICE: ...]]`), and **Dialogue lines** (`NAME: ...`).
-- **Design Bible Drawer:** Track *Cast & Voice*, *Flags & State*, *World*, and *Barks* alongside your script.
-- **Pipeline & Dialogue CSV:** Move nodes through `Blocked → Drafting → VO Ready → Shipped`, insert comic panels via **Write → Narrative**, and run **Export Dialogue CSV...** for Godot/Unity/voice actors.
+## Useful Tools
+- The bottom bar counts words, choices, and dialogue lines.
+- Use the right drawer for *Cast & Voice*, *Flags & State*, *World*, and *Barks*.
+- Track nodes through `Blocked > Drafting > VO Ready > Shipped`. **Write > Narrative** inserts comic panels and offers **Export Dialogue CSV...** for Godot, Unity, or voice actors.
 """,
 }
 

@@ -838,3 +838,168 @@ class TestUIModes(QuireWindowTestCase):
             self.assertEqual(win.read_mode_btn.text(), "Browse Wiki")
             self.assertIn("# Checklist", win.editor.toPlainText())
             win.close()
+
+    def test_research_thesis_academic_parity(self):
+        import datetime
+        import dialogs
+
+        with tempfile.TemporaryDirectory() as td:
+            sec_p = os.path.join(td, "Intro.md")
+            with open(sec_p, "w", encoding="utf-8") as f:
+                f.write("# Introduction\nOne two three four five.\n\n## References\nSmith (2024). Ignored words here.\n")
+
+            win = quire_main.QuireWindow(td)
+            win.switch_mode("research")
+            win.open_project(td)
+            win._open_chapter_rel("Intro.md")
+
+            # Lecture-note controls remain uni-only
+            self.assertTrue(win.new_lec_btn.isHidden())
+            self.assertFalse(win.act_new_lecture.isVisible())
+
+            # References section body excluded from word count in research mode (7 vs 14)
+            self.assertEqual(win.tracker.data["file_totals"]["Intro.md"], 7)
+
+            # APA / BibTeX helper auto-appends references to project-wide References tab
+            win._insert_from_source_library(" (Smith, 2024)", "Smith, J. (2024). Thesis craft. Press.")
+            self.assertIn("Smith, J. (2024). Thesis craft. Press.", win.note_editors["general"].toPlainText())
+
+            # Section word cap + due date display in tree and bottom ±10% safe-zone meter
+            due_iso = (datetime.date.today() + datetime.timedelta(days=5)).isoformat()
+            win.tracker.set_word_cap("Intro.md", 10)
+            win.tracker.set_due_date("Intro.md", due_iso)
+            win.reload_tree()
+            win.refresh_bottom_bar()
+            self.assertIn("/10", win.tree.topLevelItem(0).text(1))
+            self.assertIn("Safe:", win.stats_label.text())
+            self.assertIn("Due in 5d", win.stats_label.text())
+
+            # ExportDialog treats research as academic and includes References tab text
+            dlg = dialogs.ExportDialog(win, td, [], "Intro.md", cfg_loader=lambda: {}, cfg_saver=lambda _d: None)
+            try:
+                self.assertTrue(dlg.is_uni)
+                self.assertTrue(dlg.academic_chk.isChecked())
+                compiled = dlg._compile_current_md()
+                self.assertIn("Smith, J. (2024). Thesis craft. Press.", compiled)
+            finally:
+                dlg.close()
+            win.close()
+
+    def test_ttrpg_play_mode_dice_links_combat_and_handout(self):
+        import random
+        from PySide6.QtCore import QUrl
+        from PySide6.QtWidgets import QApplication
+        import ttrpg_tools
+
+        # 1. Fate/Fudge dice (4dF+1)
+        f_res = ttrpg_tools.roll_dice("4dF+1", rng=random.Random(42))
+        self.assertEqual(len(f_res["rolls"]), 4)
+        self.assertTrue(all(v in (-1, 0, 1) for v in f_res["rolls"]))
+        self.assertEqual(f_res["total"], sum(f_res["rolls"]) + 1)
+
+        # 2. Statblock parser & HP damage/heal helper (Temp HP first + Downed auto-add/clear)
+        stat_md = "## Goblin Boss\n- **AC / Def:** 15  |  **HP:** 21  |  **Speed:** 30 ft.\n- Attack: 1d20+4, 1d6+2 dmg.\n"
+        parsed = ttrpg_tools.parse_statblock_to_combatant(stat_md)
+        self.assertEqual((parsed["name"], parsed["ac"], parsed["hp"]), ("Goblin Boss", 15, 21))
+        parsed["temp_hp"] = 5
+        ttrpg_tools.apply_hp_delta(parsed, -8)
+        self.assertEqual((parsed["temp_hp"], parsed["hp"]), (0, 18))
+        ttrpg_tools.apply_hp_delta(parsed, -25)
+        self.assertEqual(parsed["hp"], 0)
+        self.assertIn("Downed", parsed["conditions"])
+        ttrpg_tools.apply_hp_delta(parsed, 6)
+        self.assertEqual(parsed["hp"], 6)
+        self.assertNotIn("Downed", parsed["conditions"])
+
+        with tempfile.TemporaryDirectory() as td:
+            sess_p = os.path.join(td, "Session1.md")
+            npc_p = os.path.join(td, "Goblin.md")
+            tbl_p = os.path.join(td, "Tables.md")
+            with open(sess_p, "w", encoding="utf-8") as f:
+                f.write("# Session 1\nSee [[Goblin]]. Roll 1d20+5 to spot.\n[[GM: Secret ambush DC 15]]\n")
+            with open(npc_p, "w", encoding="utf-8") as f:
+                f.write(stat_md)
+            with open(tbl_p, "w", encoding="utf-8") as f:
+                f.write("## Tavern Rumors\n- Ghost ship\n- Missing baker\n")
+
+            # 3. Campaign-wide random tables scan
+            camp_tbls = ttrpg_tools.extract_campaign_random_tables(td)
+            self.assertTrue(any("Tables — Tavern Rumors" in n for n, _e in camp_tbls))
+
+            # 4. CampaignToolsDialog: Load Party, Duplicate, Roll Init, Damage/Heal, Conditions, Pin, Insert, State
+            inserted = []
+            dlg = ttrpg_tools.CampaignToolsDialog(
+                None,
+                td,
+                get_active_text=lambda: stat_md,
+                on_insert_text=inserted.append,
+            )
+            dlg.add_party_member("Lyra")
+            dlg.data["party"][0]["ac"] = "16"
+            self.assertEqual(dlg.load_party_into_combat(), 1)
+            dlg.add_combatant_from_statblock(stat_md)
+            self.assertEqual(len(dlg.data["combatants"]), 2)
+            dup = dlg.duplicate_selected_combatant(row=1)
+            self.assertEqual(dup["name"], "Goblin Boss 2")
+            self.assertEqual(dlg.roll_initiative(rng=random.Random(7)), 1)
+            dlg.apply_damage_to_selected(amount=25, row=2)
+            self.assertIn("Downed", dlg.data["combatants"][2]["conditions"])
+            dlg.apply_heal_to_selected(amount=5, row=2)
+            self.assertNotIn("Downed", dlg.data["combatants"][2]["conditions"])
+            dlg.toggle_selected_condition("Poisoned", row=2)
+            self.assertIn("Poisoned", dlg.data["combatants"][2]["conditions"])
+            self.assertTrue(dlg.pin_quick_die("3d6+2"))
+            self.assertIn("3d6+2", dlg.data["quick_dice"])
+            dlg.perform_roll("4dF")
+            self.assertTrue(dlg.insert_last_result())
+            self.assertEqual(len(inserted), 1)
+            dlg.tbl_scope_combo.setCurrentIndex(1)
+            self.assertTrue(any("Tavern Rumors" in n for n, _e in dlg._cached_tables))
+            dlg.tabs.setCurrentIndex(1)
+            dlg.resize(840, 610)
+            dlg.close()
+
+            reopened = ttrpg_tools.CampaignToolsDialog(None, td)
+            self.assertEqual(reopened.tabs.currentIndex(), 1)
+            reopened.close()
+
+            # 5. Campaign Play Mode: clickable dice:, Player View, Copy Handout, [[Wiki-Link]] nav
+            win = quire_main.QuireWindow(td)
+            win.switch_mode("campaign")
+            win.open_project(td)
+            win._open_chapter_rel("Session1.md")
+            win.toggle_read_mode(True)
+            _APP.processEvents()
+            self.assertFalse(win.wiki_nav_bar.isHidden())
+            self.assertTrue(win.wiki_home_btn.isHidden())
+            self.assertFalse(win.gm_player_view_btn.isHidden())
+            self.assertFalse(win.gm_copy_handout_btn.isHidden())
+
+            html_gm = win.preview_browser.toHtml()
+            self.assertIn("dice:1d20%2B5", html_gm)
+            self.assertIn("Secret ambush DC 15", html_gm)
+
+            # Click inline dice link -> logs roll into campaign_tools.json
+            win._on_preview_anchor_clicked(QUrl("dice:1d20%2B5"))
+            after_roll = ttrpg_tools.load_campaign_tools(td)
+            self.assertTrue(any("1d20+5" in ln for ln in after_roll["roll_log"]))
+
+            # Player View hides [[GM: ...]] secrets on screen
+            win.toggle_player_view(True)
+            _APP.processEvents()
+            self.assertNotIn("Secret ambush DC 15", win.preview_browser.toHtml())
+
+            # Copy as Player Handout strips secrets to clipboard
+            cleaned = win.copy_as_player_handout()
+            self.assertNotIn("Secret ambush DC 15", cleaned)
+            self.assertEqual(QApplication.clipboard().text(), cleaned)
+
+            # In-place [[Wiki-Link]] navigation + Back/Forward works in Campaign mode
+            win._on_preview_anchor_clicked(QUrl("wikilink:Goblin"))
+            self.assertEqual(win.current_rel_path, "Goblin.md")
+            self.assertTrue(win.wiki_back_btn.isEnabled())
+            win._wiki_go_back()
+            self.assertEqual(win.current_rel_path, "Session1.md")
+            win._wiki_go_forward()
+            self.assertEqual(win.current_rel_path, "Goblin.md")
+            win.close()

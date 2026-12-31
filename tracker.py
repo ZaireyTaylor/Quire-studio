@@ -1,5 +1,6 @@
 import datetime
 import json
+import math
 import os
 import time
 
@@ -32,11 +33,19 @@ def count_words(text, exclude_references=False, exclude_cover=False):
     cleaned = strip_inline_markers(cleaned)
     return len(strip_alignment_tags(cleaned).split())
 
-def compute_streak_from_daily(daily_words_map, min_words=DEFAULT_STREAK_MIN_WORDS):
-    """Compute current/longest streak from {ISO date: word count} using a minimum daily threshold."""
+def compute_streak_from_daily(daily_words_map, min_words=DEFAULT_STREAK_MIN_WORDS, grace_days_per_week=0):
+    """Compute current/longest streak from {ISO date: word count} using a minimum daily threshold.
+
+    When `grace_days_per_week` is 1 or 2, up to that many missed days per ISO
+    calendar week preserve an active streak instead of resetting it to 0.
+    `days_written_this_month` counts any day in the current month with words > 0.
+    """
     thresh = max(1, int(min_words))
+    grace_limit = max(0, min(2, int(grace_days_per_week or 0)))
     daily_map = {}
     active_dates = set()
+    today = datetime.date.today()
+    days_written_this_month = 0
     for d_key, raw_tot in (daily_words_map or {}).items():
         try:
             ed = datetime.date.fromisoformat(str(d_key))
@@ -46,32 +55,89 @@ def compute_streak_from_daily(daily_words_map, min_words=DEFAULT_STREAK_MIN_WORD
         daily_map[str(d_key)] = tot
         if tot >= thresh:
             active_dates.add(ed)
-    today = datetime.date.today()
+        if tot > 0 and ed.year == today.year and ed.month == today.month:
+            days_written_this_month += 1
+
+    # Current streak allowing up to `grace_limit` missed days per ISO week
     cur_streak = 0
-    probe = today if today in active_dates else (today - datetime.timedelta(days=1))
-    while probe in active_dates:
-        cur_streak += 1
-        probe -= datetime.timedelta(days=1)
+    if grace_limit == 0:
+        probe = today if today in active_dates else (today - datetime.timedelta(days=1))
+        while probe in active_dates:
+            cur_streak += 1
+            probe -= datetime.timedelta(days=1)
+    else:
+        grace_used = {}
+        earliest = min(active_dates) if active_dates else today
+        probe = today if today in active_dates else (today - datetime.timedelta(days=1))
+        # Allow skipping today without consuming a grace day if yesterday was active
+        while probe >= earliest:
+            if probe in active_dates:
+                cur_streak += 1
+                probe -= datetime.timedelta(days=1)
+                continue
+            wk = probe.isocalendar()[:2]
+            used = grace_used.get(wk, 0)
+            if used < grace_limit and cur_streak >= 0:
+                # Only bridge a missed day if there is an active day earlier
+                if any(d < probe for d in active_dates):
+                    grace_used[wk] = used + 1
+                    probe -= datetime.timedelta(days=1)
+                    continue
+            break
+
     longest = 0
     run = 0
     prev = None
+    grace_used_long = {}
     for d in sorted(active_dates):
-        if prev is not None and (d - prev).days == 1:
-            run += 1
-        else:
+        if prev is None:
             run = 1
+        else:
+            gap = (d - prev).days
+            if gap == 1:
+                run += 1
+            elif grace_limit > 0 and gap > 1:
+                ok = True
+                temp_used = dict(grace_used_long)
+                step = prev + datetime.timedelta(days=1)
+                while step < d:
+                    wk = step.isocalendar()[:2]
+                    if temp_used.get(wk, 0) >= grace_limit:
+                        ok = False
+                        break
+                    temp_used[wk] = temp_used.get(wk, 0) + 1
+                    step += datetime.timedelta(days=1)
+                if ok:
+                    grace_used_long = temp_used
+                    run += 1
+                else:
+                    grace_used_long = {}
+                    run = 1
+            else:
+                run = 1
         longest = max(longest, run)
         prev = d
+
+    fresh_start_hint = ""
+    if cur_streak == 0:
+        if today.day == 1:
+            fresh_start_hint = "Fresh month — today is a clean day one."
+        elif today.weekday() == 0:
+            fresh_start_hint = "New week — a clean slate to begin."
+
     return {
         "current_streak": cur_streak,
         "longest_streak": longest,
         "active_days": len(active_dates),
+        "days_written_this_month": days_written_this_month,
+        "grace_days_per_week": grace_limit,
+        "fresh_start_hint": fresh_start_hint,
         "daily_map": daily_map,
         "min_words": thresh,
     }
 
 
-def get_app_wide_streak_stats(project_folders, min_words=DEFAULT_STREAK_MIN_WORDS, current_tracker=None):
+def get_app_wide_streak_stats(project_folders, min_words=DEFAULT_STREAK_MIN_WORDS, current_tracker=None, grace_days_per_week=0):
     """Aggregate daily word counts across all known project folders and compute streak stats."""
     seen = set()
     combined = {}
@@ -113,7 +179,7 @@ def get_app_wide_streak_stats(project_folders, min_words=DEFAULT_STREAK_MIN_WORD
         except Exception:
             continue
 
-    res = compute_streak_from_daily(combined, min_words=min_words)
+    res = compute_streak_from_daily(combined, min_words=min_words, grace_days_per_week=grace_days_per_week)
     res["project_count"] = len(seen)
     return res
 
@@ -180,6 +246,15 @@ class ProjectTracker:
                 self.active_seconds += gap
                 self.session_seconds += gap
         self.last_key_ts = now
+
+    def seconds_since_last_keystroke(self):
+        if self.last_key_ts is None:
+            return float("inf")
+        return max(0.0, time.time() - self.last_key_ts)
+
+    @property
+    def last_keystroke_ts(self):
+        return self.last_key_ts
 
     def is_idle_paused(self):
         if self.is_paused or self.last_key_ts is None or self.idle_timeout <= 0:
@@ -422,9 +497,57 @@ class ProjectTracker:
             "words_per_writing_day": wpwd,
         }
 
-    def get_streak_stats(self, min_words=DEFAULT_STREAK_MIN_WORDS, extra_folders=None):
+    def get_streak_stats(self, min_words=DEFAULT_STREAK_MIN_WORDS, extra_folders=None, grace_days_per_week=0):
         folders = [self.root_folder, *(extra_folders or [])]
-        return get_app_wide_streak_stats(folders, min_words=min_words, current_tracker=self)
+        return get_app_wide_streak_stats(
+            folders, min_words=min_words, current_tracker=self, grace_days_per_week=grace_days_per_week
+        )
+
+    def get_sessions_left(self, rel_path, current_words=0, unchecked_chunks=0):
+        """Return a realistic remaining-sessions estimate (chunk count or 1.5x padded range)."""
+        chunks = max(0, int(unchecked_chunks or 0))
+        if chunks > 0:
+            return {
+                "mode": "chunks",
+                "chunks_left": chunks,
+                "label": f"{chunks} chunk{'s' if chunks != 1 else ''} left",
+            }
+        cap = self.get_word_cap(rel_path) if rel_path else 0
+        if cap <= 0:
+            return {"mode": "none", "label": ""}
+        remaining = max(0, cap - max(0, int(current_words or 0)))
+        if remaining == 0:
+            return {"mode": "done", "label": "Target reached"}
+
+        daily = self.data.get("daily", {}) if isinstance(self.data.get("daily"), dict) else {}
+        daily_totals = [
+            int(e.get("words", 0) or 0) + int(e.get("backlog_words", 0) or 0)
+            for e in daily.values()
+            if isinstance(e, dict) and (int(e.get("words", 0) or 0) + int(e.get("backlog_words", 0) or 0)) > 0
+        ]
+        sprints = [
+            int(s.get("words", 0) or 0)
+            for s in (self.data.get("sprint_history") or [])
+            if isinstance(s, dict) and s.get("completed") and int(s.get("words", 0) or 0) > 0
+        ]
+        sessions_seen = max(len(daily_totals), len(sprints))
+        if sessions_seen < 5:
+            return {
+                "mode": "insufficient",
+                "sessions_seen": sessions_seen,
+                "label": "Need a few more sessions to estimate",
+            }
+        sample = daily_totals if len(daily_totals) >= 5 else sprints
+        avg_per_sess = max(1.0, sum(sample) / float(len(sample)))
+        low = max(1, math.ceil(remaining / avg_per_sess))
+        high = max(low, math.ceil(low * 1.5))
+        return {
+            "mode": "range",
+            "low": low,
+            "high": high,
+            "sessions_seen": sessions_seen,
+            "label": f"{low}\u2013{high} sessions" if high > low else f"{low} session",
+        }
 
     def get_status(self, rel_path):
         defaults = {
@@ -621,7 +744,7 @@ class ProjectTracker:
 
 if __name__ == "__main__":
     import sys
-    from edition import PROFILE, get_config_file_path, migrate_legacy_config_file
+    from edition import IS_PUBLIC, PROFILE, get_config_file_path, migrate_legacy_config_file
     # Supports both bare invocation and `--main` JSON output for desktop widgets/plasmoid
     _ = "--main" in sys.argv[1:]
     cfg_p = get_config_file_path(PROFILE["cfg_filename"])
@@ -640,7 +763,25 @@ if __name__ == "__main__":
         sys.exit(0)
     tr = ProjectTracker(folder)
     s = tr.get_summary_stats()
+    st = tr.get_streak_stats(
+        min_words=int(cfg.get("streak_min_words", DEFAULT_STREAK_MIN_WORDS) or DEFAULT_STREAK_MIN_WORDS),
+        grace_days_per_week=int(cfg.get("streak_grace_days", 0) or 0),
+    )
     s["ok"] = True
     s["project"] = os.path.basename(os.path.abspath(folder))
+    s["project_folder"] = os.path.abspath(folder)
     s["today_time_str"] = format_duration(s["today_secs"])
+    s["days_written_this_month"] = st.get("days_written_this_month", 0)
+    s["current_streak"] = st.get("current_streak", 0)
+    if not IS_PUBLIC:
+        try:
+            from focus_tools import get_active_project_breadcrumb
+            bc = get_active_project_breadcrumb(folder)
+            if bc:
+                s["breadcrumb_next"] = bc.get("next_step", "")
+                s["breadcrumb_when"] = bc.get("when_where", "")
+                s["breadcrumb_rel"] = bc.get("rel_path", "")
+                s["breadcrumb_line"] = int(bc.get("line", 1) or 1)
+        except Exception:
+            pass
     print(json.dumps(s))

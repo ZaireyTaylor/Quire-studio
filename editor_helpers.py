@@ -515,9 +515,9 @@ class EditorActionsMixin:
             self.read_mode_act.setText("Browse Wiki (Use Mode)" if self.app_mode == "wiki" else "Reading / Preview Mode")
             self.read_mode_act.blockSignals(False)
         if hasattr(self, "wiki_nav_bar"):
-            self.wiki_nav_bar.setVisible(self._read_mode and self.app_mode == "wiki")
-        # Widen reader column in Wiki Reading Mode so tables/diagrams breathe
-        target_max_w = max(self.editor_max_width, 960) if (self._read_mode and self.app_mode == "wiki") else self.editor_max_width
+            self.wiki_nav_bar.setVisible(self._read_mode and self.app_mode in ("wiki", "campaign"))
+        # Widen reader column in Wiki/Campaign Reading Mode so tables/diagrams breathe
+        target_max_w = max(self.editor_max_width, 960) if (self._read_mode and self.app_mode in ("wiki", "campaign")) else self.editor_max_width
         if hasattr(self, "preview_browser"):
             self.preview_browser.setMaximumWidth(target_max_w)
         if hasattr(self, "editor_stack"):

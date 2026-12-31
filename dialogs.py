@@ -982,7 +982,7 @@ class ExportDialog(QDialog):
         self.resize(520, 440)
         self.root_folder = root_folder
         self.current_chapter_rel = current_chapter_rel
-        self.is_uni = getattr(parent, "app_mode", "book") == "uni"
+        self.is_uni = getattr(parent, "app_mode", "book") in ("uni", "research")
         self._load_cfg = cfg_loader or (lambda: {})
         self._save_cfg = cfg_saver or (lambda _d: None)
         self.presets = dict(DEFAULT_EXPORT_PRESETS)
@@ -1197,7 +1197,7 @@ class ExportDialog(QDialog):
             "lecturer": self.m_lect_edit.text().strip(),
         }
         parent = self.parent()
-        refs = parent.note_editors["general"].toPlainText() if (parent and getattr(parent, "app_mode", "") == "uni") else ""
+        refs = parent.note_editors["general"].toPlainText() if (parent and getattr(parent, "app_mode", "") in ("uni", "research")) else ""
         return compile_export_markdown(
             self.root_folder,
             scope=self.scope_combo.currentData(),
@@ -1391,7 +1391,7 @@ class CompanionPanelsWindow(QMainWindow):
 class GoalsDialog(QDialog):
     """Dialog for daily/weekly/project word goals and writing days per week."""
 
-    def __init__(self, parent, daily_goal=500, weekly_goal=2500, book_goal=100000, writing_days=5, streak_min_words=50):
+    def __init__(self, parent, daily_goal=500, weekly_goal=2500, book_goal=100000, writing_days=5, streak_min_words=50, grace_days_per_week=0):
         super().__init__(parent)
         self.setWindowTitle("Word Goals & Schedule")
         self.resize(440, 310)
@@ -1440,6 +1440,15 @@ class GoalsDialog(QDialog):
         )
         self.streak_min_spin.setValue(max(1, int(streak_min_words)))
         form.addRow("Streak Day Minimum:", self.streak_min_spin)
+
+        self.grace_days_spin = QSpinBox()
+        self.grace_days_spin.setRange(0, 2)
+        self.grace_days_spin.setSuffix(" days/week")
+        self.grace_days_spin.setToolTip(
+            "Allow 1 or 2 missed days per week without resetting your streak to zero."
+        )
+        self.grace_days_spin.setValue(max(0, min(2, int(grace_days_per_week or 0))))
+        form.addRow("Streak Grace Days:", self.grace_days_spin)
 
         lay.addLayout(form)
 
@@ -1502,5 +1511,8 @@ class GoalsDialog(QDialog):
             int(self.days_spin.value()),
             int(self.streak_min_spin.value()),
         )
+
+    def get_grace_days(self):
+        return int(self.grace_days_spin.value())
 
 

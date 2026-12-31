@@ -67,7 +67,6 @@ fi
   --add-data "CHANGELOG.md:." \
   "${EXTRA_OVERLAY[@]}" \
   --add-data "$EN_GZ:spellchecker/resources" \
-  --exclude-module PySide6.QtNetwork \
   --exclude-module PySide6.QtQml \
   --exclude-module PySide6.QtQuick \
   --exclude-module PySide6.QtPdf \
@@ -89,12 +88,11 @@ cp dist/QuirePersonalWidget/QuirePersonalWidget dist/QuirePersonal/
 cp tracker.py quire.plasmoid dist/QuirePersonal/
 rm -rf dist/QuirePersonalWidget
 
-# Zero-risk Qt pruning: remove unused QML/Quick/Pdf/Network/VirtualKeyboard libs, unused plugins, and non-English translations
+# Zero-risk Qt pruning: remove unused QML/Quick/Pdf/VirtualKeyboard libs (keep QtNetwork for single-instance QLocalServer), unused plugins, and non-English translations
 QT_DIR="dist/QuirePersonal/_internal/PySide6/Qt"
 rm -f "$QT_DIR"/lib/libQt6Quick*.so* "$QT_DIR"/lib/libQt6Qml*.so* \
-      "$QT_DIR"/lib/libQt6Pdf*.so* "$QT_DIR"/lib/libQt6Network*.so* \
-      "$QT_DIR"/lib/libQt6VirtualKeyboard*.so* \
-      dist/QuirePersonal/_internal/PySide6/QtNetwork*.so
+      "$QT_DIR"/lib/libQt6Pdf*.so* \
+      "$QT_DIR"/lib/libQt6VirtualKeyboard*.so*
 rm -rf "$QT_DIR"/plugins/egldeviceintegrations "$QT_DIR"/plugins/qmltooling \
        "$QT_DIR"/plugins/virtualkeyboard "$QT_DIR"/plugins/networkinformation \
        "$QT_DIR"/plugins/tls "$QT_DIR"/plugins/sqldrivers

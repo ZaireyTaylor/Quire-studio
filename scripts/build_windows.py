@@ -18,7 +18,6 @@ import zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EXCLUDED_MODULES = (
-    "PySide6.QtNetwork",
     "PySide6.QtQml",
     "PySide6.QtQuick",
     "PySide6.QtPdf",
@@ -94,7 +93,6 @@ def _prune_qt_bundle(dist_dir):
         "Qt6Quick*.dll",
         "Qt6Qml*.dll",
         "Qt6Pdf*.dll",
-        "Qt6Network*.dll",
         "Qt6VirtualKeyboard*.dll",
     )
     if os.path.isdir(bin_dir):

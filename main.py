@@ -37,7 +37,7 @@ from backup import (
     extract_rclone_remote_name, is_rclone_auth_error, resolve_project_backup_target,
 )
 from checker import SpellHighlighter, add_custom_word, check_word_capitalization, get_minor_autocorrect, get_suggestions, is_unknown_word, load_custom_words, load_project_lore_words, select_word_span_at
-from formatting import DEFAULT_TEXT_STYLES, INLINE_MARKER_RE, STYLE_PRESETS, format_apa7_intext, format_apa7_reference, format_block, normalize_text_styles, parse_block, render_markdown_preview_html, strip_inline_markers
+from formatting import DEFAULT_TEXT_STYLES, INLINE_MARKER_RE, STYLE_PRESETS, format_apa7_intext, format_apa7_reference, format_block, normalize_text_styles, parse_block, render_markdown_preview_html, strip_gm_blocks, strip_inline_markers
 from antigrav_bridge import AntigravityReviewDialog
 from bug_reporter import BugReportDialog, install_crash_logger
 from corkboard_view import CorkboardWidget
@@ -55,8 +55,9 @@ from studio_tools import (
 )
 from timeline_view import TimelineDialog, TimelineWidget, migrate_timeline_chapter_path
 from ttrpg_tools import (
-    CampaignToolsDialog, TTRPG_TEMPLATES, extract_rollable_tables,
-    load_campaign_tools, roll_table_entry, save_campaign_tools,
+    CampaignToolsDialog, TTRPG_TEMPLATES, extract_campaign_random_tables,
+    extract_rollable_tables, load_campaign_tools, parse_statblock_to_combatant,
+    roll_dice, roll_table_entry, save_campaign_tools,
 )
 from themes import THEMES, build_stylesheet
 
@@ -80,6 +81,15 @@ from feature_pack import (
     WikiLinkCompleterPopup, decrypt_text, encrypt_text,
     extract_open_wikilink_query, insert_next_footnote, is_encrypted_text,
     move_to_project_trash,
+)
+from focus_tools import (
+    FocusPresetsDialog, ParkingLotDialog, ParkingLotTriageDialog,
+    QuickBreadcrumbDialog, ReEntryBannerWidget, ResolveLookupsDialog,
+    SingleInstanceServer, SprintCompleteBanner, StartSprintDialog,
+    append_parking_lot_item, extract_reentry_context, generate_essay_chunks,
+    get_file_breadcrumb, get_local_cursor_pos, load_focus_presets,
+    parse_unchecked_chunks, prune_local_cursor_state, save_file_breadcrumb,
+    save_local_cursor_pos, scan_lookup_markers, send_to_running_instance,
 )
 
 CFG_PATH = get_config_file_path(PROFILE["cfg_filename"])
@@ -220,6 +230,28 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
             self.streak_min_words = max(1, int(cfg.get("streak_min_words", DEFAULT_STREAK_MIN_WORDS)))
         except (TypeError, ValueError):
             self.streak_min_words = DEFAULT_STREAK_MIN_WORDS
+        try:
+            self.streak_grace_days = max(0, min(2, int(cfg.get("streak_grace_days", 0) or 0)))
+        except (TypeError, ValueError):
+            self.streak_grace_days = 0
+        self.calm_focus_bar = bool(cfg.get("calm_focus_bar", False))
+        self.delayed_spellcheck = bool(cfg.get("delayed_spellcheck", False))
+        self.prompt_breadcrumb_on_close = bool(cfg.get("prompt_breadcrumb_on_close", False))
+        self.focus_presets, self.active_focus_preset = load_focus_presets(cfg)
+        self._pre_focus_state = None
+        self._sprint_chime_enabled = bool(cfg.get("sprint_chime_enabled", False))
+        self._last_sprint_mins = max(1, int(cfg.get("last_sprint_mins", 25) or 25))
+        self._micro_start_target_words = 0
+        self._micro_start_mode = ""
+        self._sprint_start_doc_words = 0
+        self._sprint_pending_finish = False
+        self._sprint_finish_words = 0
+        self._sprint_finish_mins = 0
+        self._sprint_bonus_words = 0
+        self._sprint_parked_count = 0
+        self._sprint_banner_active = False
+        self._last_spell_block_num = -1
+        self._ipc_server = None
         self.backup_remote = cfg.get("backup_remote", "")
         self.backup_on_exit = bool(cfg.get("backup_on_exit", False))
         self.backup_per_project_subfolder = bool(cfg.get("backup_per_project_subfolder", True))
@@ -238,6 +270,7 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
         self.is_dirty = False
         self.last_saved_str = ""
         self.focus_mode = False
+        self._player_view_mode = False
         self._show_left_pane = bool(cfg.get("show_left_pane", True))
         self._show_notes_pane = bool(cfg.get("show_notes_pane", True))
         raw_pl = cfg.get("panel_layout", {}) if isinstance(cfg.get("panel_layout"), dict) else {}
@@ -335,6 +368,11 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
         self.ui_timer.setInterval(1000)
         self.ui_timer.timeout.connect(self.refresh_bottom_bar)
         self.ui_timer.start()
+
+        self._delayed_spell_timer = QTimer(self)
+        self._delayed_spell_timer.setSingleShot(True)
+        self._delayed_spell_timer.setInterval(2500)
+        self._delayed_spell_timer.timeout.connect(self._flush_delayed_spell_block)
 
         self.build_info = _load_build_info()
         raw_hidden = cfg.get("hidden_tabs", {})
@@ -452,14 +490,21 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
         self.act_project_search = find_sub.addAction("Search Across Project (Snippets)...", self.open_project_search, QKeySequence("Ctrl+Shift+H"))
         insert_sub = write_menu.addMenu("Insert")
         self.act_insert_wikilink = insert_sub.addAction("[[Wiki-Link]]...", self.open_wiki_link_inserter, QKeySequence("Ctrl+K"))
+        self.act_insert_lookup = insert_sub.addAction("[[LOOKUP: ...]] Marker", self.insert_lookup_marker, QKeySequence("Ctrl+Shift+L"))
         self.act_insert_table = insert_sub.addAction("Markdown Table...", self.open_table_builder)
         self.act_insert_image = insert_sub.addAction("Image File...", self.insert_local_image)
         self.act_insert_footnote = insert_sub.addAction("Footnote ([^1])", self.insert_footnote)
         insert_sub.addAction("Scene Break (---)", self.insert_scene_break)
+        self.act_undo_menu = write_menu.addAction("Undo", lambda: self.editor.undo() if hasattr(self, "editor") else None, QKeySequence.Undo)
+        self.act_redo_menu = write_menu.addAction("Redo", lambda: self.editor.redo() if hasattr(self, "editor") else None, QKeySequence.Redo)
         write_menu.addSeparator()
 
         links_sub = write_menu.addMenu("Links && Research")
         self.act_lookup = links_sub.addAction("Continuity && Research Lookup...", self.open_continuity_lookup, QKeySequence(sc["lookup"]))
+        self.act_resolve_lookups = links_sub.addAction("Resolve [[LOOKUP:]] Markers...", self.open_resolve_lookups_dialog)
+        self.act_parking_lot = links_sub.addAction("Parking Lot (Quick Capture)...", self.open_parking_lot_capture, QKeySequence("Ctrl+Shift+Space"))
+        self.act_parking_triage = links_sub.addAction("Triage Parking Lot...", self.open_parking_lot_triage)
+        self.act_set_breadcrumb = links_sub.addAction("Set Next-Step Breadcrumb...", self.prompt_next_step_breadcrumb)
         self.act_backlinks = links_sub.addAction("Backlinks && #Tags...", self.open_backlinks_tags_dialog)
         self.act_link_map = links_sub.addAction("Local Link Map...", self.open_local_link_map_dialog)
         self.act_vault_health = links_sub.addAction("Vault Health (Broken Links && Orphans)...", self.open_vault_health_dialog)
@@ -473,6 +518,7 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
         self.academic_menu = write_menu.addMenu(PROFILE["academic_menu"])
         self.act_sources = self.academic_menu.addAction("Lecture Notes && Source Library...", self.open_source_library, QKeySequence(sc["source_library"]))
         self.academic_menu.addAction("Citation && Reference Helper (APA / MLA / Chicago / IEEE)...", self.open_apa_helper)
+        self.academic_menu.addAction("Generate Essay Micro-Chunks", self.generate_uni_essay_chunks)
 
         self.campaign_menu = write_menu.addMenu("Campaign (GM)")
         self.campaign_menu.addAction("GM Toolkit (Dice, Combat, Party, Clocks)...", self.open_campaign_tools, QKeySequence("Ctrl+Shift+G"))
@@ -481,6 +527,9 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
             tpl_sub.addAction(tpl_name, lambda checked=False, tn=tpl_name: self.insert_ttrpg_template(tn))
         self.campaign_menu.addAction("Roll Random Table (Current Doc)...", self.roll_doc_random_table)
         self.campaign_menu.addAction("Insert [[GM: ...]] Secret Block", self.insert_gm_secret_block)
+        self.campaign_menu.addSeparator()
+        self.campaign_menu.addAction("Copy as Player Handout", self.copy_as_player_handout)
+        self.campaign_menu.addAction("Send Statblock to Combat Tracker", self.send_statblock_to_combat)
         self.mode_tools_menu = write_menu.addMenu("Mode Tools")
         write_menu.addSeparator()
 
@@ -534,10 +583,12 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
         self.continuous_act.triggered.connect(self.toggle_continuous_mode)
         view_menu.addAction(self.continuous_act)
         view_menu.addSeparator()
-        self.focus_act = QAction("Focus Mode (Hide Sidebars)", self, checkable=True, checked=False)
+        self.focus_act = QAction("Focus Mode (Apply Preset)", self, checkable=True, checked=False)
         self.focus_act.setShortcut(QKeySequence(sc["focus_mode"]))
         self.focus_act.triggered.connect(self.toggle_focus_mode)
         view_menu.addAction(self.focus_act)
+        self.focus_preset_menu = view_menu.addMenu("Focus Mode Preset")
+        self._rebuild_focus_presets_menu()
         self.fullscreen_act = QAction("Fullscreen Window", self, checkable=True, checked=False)
         self.fullscreen_act.setShortcut(QKeySequence(sc["fullscreen"]))
         self.fullscreen_act.triggered.connect(self.toggle_fullscreen)
@@ -554,6 +605,15 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
         self.dim_para_act = QAction("Dim Inactive Paragraphs", self, checkable=True, checked=self.dim_paragraphs)
         self.dim_para_act.triggered.connect(self.toggle_dim_paragraphs)
         display_sub.addAction(self.dim_para_act)
+        self.calm_focus_bar_act = QAction("Calm Focus Bar (Hide Numbers in Focus Mode)", self, checkable=True, checked=self.calm_focus_bar)
+        self.calm_focus_bar_act.triggered.connect(self.toggle_calm_focus_bar)
+        display_sub.addAction(self.calm_focus_bar_act)
+        self.delayed_spell_act = QAction("Delay Spellcheck While Typing", self, checkable=True, checked=self.delayed_spellcheck)
+        self.delayed_spell_act.triggered.connect(self.toggle_delayed_spellcheck)
+        display_sub.addAction(self.delayed_spell_act)
+        self.prompt_crumb_act = QAction("Prompt Next Step on Switch / Close", self, checkable=True, checked=self.prompt_breadcrumb_on_close)
+        self.prompt_crumb_act.triggered.connect(self.toggle_prompt_breadcrumb_on_close)
+        display_sub.addAction(self.prompt_crumb_act)
         display_sub.addSeparator()
         display_sub.addAction("Zoom In", lambda: self.zoom_editor(1), QKeySequence("Ctrl+="))
         display_sub.addAction("Zoom Out", lambda: self.zoom_editor(-1), QKeySequence("Ctrl+-"))
@@ -805,6 +865,19 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
         self.sprint_bar.setVisible(False)
         center_layout.addWidget(self.sprint_bar)
 
+        self.sprint_complete_banner = SprintCompleteBanner(self)
+        self.sprint_complete_banner.triage_clicked.connect(self.open_parking_lot_triage)
+        self.sprint_complete_banner.keep_going_clicked.connect(self._keep_going_after_micro_start)
+        self.sprint_complete_banner.dismiss_clicked.connect(self._dismiss_sprint_banner)
+        center_layout.addWidget(self.sprint_complete_banner)
+
+        self.reentry_banner = ReEntryBannerWidget(self)
+        self.reentry_banner.jump_clicked.connect(self._jump_to_reentry_cursor)
+        self.reentry_banner.edit_clicked.connect(self.prompt_next_step_breadcrumb)
+        self.reentry_banner.hemingway_clicked.connect(self._stop_mid_sentence_breadcrumb)
+        self.reentry_banner.dismiss_clicked.connect(lambda: self.reentry_banner.setVisible(False))
+        center_layout.addWidget(self.reentry_banner)
+
         self.format_bar = _HorizontalScrollArea(base_height=34, bar_extra=6)
         self.format_bar.setObjectName("FormatBarScroll")
         fmt_inner = QWidget()
@@ -823,6 +896,20 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
         self.fmt_sep0.setFrameShape(QFrame.VLine)
         self.fmt_sep0.setFrameShadow(QFrame.Plain)
         fmt_lay.addWidget(self.fmt_sep0)
+        self.undo_btn = QPushButton("↶")
+        self.undo_btn.setFixedSize(26, 24)
+        self.undo_btn.setFocusPolicy(Qt.NoFocus)
+        self.undo_btn.setToolTip("Undo (Ctrl+Z)")
+        self.undo_btn.setStyleSheet("padding: 0px;")
+        self.undo_btn.clicked.connect(lambda: self.editor.undo() if hasattr(self, "editor") else None)
+        self.redo_btn = QPushButton("↷")
+        self.redo_btn.setFixedSize(26, 24)
+        self.redo_btn.setFocusPolicy(Qt.NoFocus)
+        self.redo_btn.setToolTip("Redo (Ctrl+Shift+Z)")
+        self.redo_btn.setStyleSheet("padding: 0px;")
+        self.redo_btn.clicked.connect(lambda: self.editor.redo() if hasattr(self, "editor") else None)
+        fmt_lay.addWidget(self.undo_btn)
+        fmt_lay.addWidget(self.redo_btn)
         self.style_btns = {}
         for key, label, tip in [
             ("title", "Title", "Title (# )"),
@@ -1023,6 +1110,7 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
         self.editor.cursorPositionChanged.connect(self._sync_format_bar)
         self.editor.cursorPositionChanged.connect(self._apply_typewriter_scroll)
         self.editor.cursorPositionChanged.connect(self._apply_paragraph_dimming)
+        self.editor.cursorPositionChanged.connect(self._on_delayed_spell_cursor_changed)
         self.editor.selectionChanged.connect(self._update_selection_word_count)
         self.editor.installEventFilter(self)
         self.editor.viewport().installEventFilter(self)
@@ -1032,6 +1120,7 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
             muted_color=THEMES[self.current_theme]["muted"],
             bg_color=THEMES[self.current_theme]["bg_main"],
         )
+        self.highlighter.delayed_mode = self.delayed_spellcheck
         self.editor.setContextMenuPolicy(Qt.CustomContextMenu)
         self.editor.customContextMenuRequested.connect(self.on_editor_context_menu)
         self.preview_page = QWidget()
@@ -1070,16 +1159,27 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
         self.wiki_outline_btn.clicked.connect(self._show_wiki_outline_menu)
         self.wiki_search_btn = QPushButton("Search Vault")
         self.wiki_search_btn.clicked.connect(self.open_project_search)
+        self.gm_player_view_btn = QPushButton("Player View")
+        self.gm_player_view_btn.setCheckable(True)
+        self.gm_player_view_btn.setToolTip("Hide [[GM: ...]] / [[SECRET: ...]] blocks while viewing or screen-sharing")
+        self.gm_player_view_btn.setVisible(False)
+        self.gm_player_view_btn.toggled.connect(self.toggle_player_view)
+        self.gm_copy_handout_btn = QPushButton("Copy Handout")
+        self.gm_copy_handout_btn.setToolTip("Copy note (or selection) to clipboard with [[GM: ...]] secrets stripped")
+        self.gm_copy_handout_btn.setVisible(False)
+        self.gm_copy_handout_btn.clicked.connect(self.copy_as_player_handout)
         self.wiki_edit_btn = QPushButton("Edit Page")
         self.wiki_edit_btn.clicked.connect(lambda: self.toggle_read_mode(False))
         self._wiki_back_sc = QShortcut(QKeySequence("Alt+Left"), self)
-        self._wiki_back_sc.activated.connect(lambda: self._wiki_go_back() if (self.app_mode == "wiki" and self._read_mode) else None)
+        self._wiki_back_sc.activated.connect(lambda: self._wiki_go_back() if (self.app_mode in ("wiki", "campaign") and self._read_mode) else None)
         self._wiki_fwd_sc = QShortcut(QKeySequence("Alt+Right"), self)
-        self._wiki_fwd_sc.activated.connect(lambda: self._wiki_go_forward() if (self.app_mode == "wiki" and self._read_mode) else None)
+        self._wiki_fwd_sc.activated.connect(lambda: self._wiki_go_forward() if (self.app_mode in ("wiki", "campaign") and self._read_mode) else None)
         wnb_lay.addWidget(self.wiki_back_btn)
         wnb_lay.addWidget(self.wiki_fwd_btn)
         wnb_lay.addWidget(self.wiki_home_btn)
         wnb_lay.addWidget(self.wiki_breadcrumb_lbl, 1)
+        wnb_lay.addWidget(self.gm_player_view_btn)
+        wnb_lay.addWidget(self.gm_copy_handout_btn)
         wnb_lay.addWidget(self.wiki_outline_btn)
         wnb_lay.addWidget(self.wiki_search_btn)
         wnb_lay.addWidget(self.wiki_edit_btn)
@@ -1624,6 +1724,10 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
             self.welcome_hints.setStyleSheet(f"color: {t['muted']}; font-size: 11px; padding: 6px;")
         self.chapter_banner.setStyleSheet(f"font-size: 13px; font-weight: bold; color: {t['text']}; padding: 6px; background: {t['bg_panel']}; border: 1px solid {t['border']}; border-radius: 4px;")
         self.sprint_bar.setStyleSheet(f"QProgressBar {{ background-color: {t['bg_bar']}; border: 1px solid {t['border']}; border-radius: 5px; text-align: center; color: {t['text']}; font-size: 11px; font-weight: bold; }} QProgressBar::chunk {{ background-color: {t['accent']}; border-radius: 4px; }}")
+        if hasattr(self, "reentry_banner"):
+            self.reentry_banner.apply_theme(t)
+        if hasattr(self, "sprint_complete_banner"):
+            self.sprint_complete_banner.apply_theme(t)
         self.format_bar.setStyleSheet(
             f"QScrollArea#FormatBarScroll {{ background-color: {t['bg_panel']}; border: 1px solid {t['border']}; border-radius: 4px; }} "
             f"QScrollArea#FormatBarScroll > QWidget > QWidget {{ background: transparent; border: none; }} "
@@ -2032,7 +2136,8 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
         if hasattr(self, "read_mode_act"):
             self.read_mode_act.setText("Browse Wiki (Use Mode)" if self.app_mode == "wiki" else "Reading / Preview Mode")
         if hasattr(self, "wiki_nav_bar"):
-            self.wiki_nav_bar.setVisible(self._read_mode and self.app_mode == "wiki")
+            self.wiki_nav_bar.setVisible(self._read_mode and self.app_mode in ("wiki", "campaign"))
+            self._update_wiki_nav_ui()
         if self._show_timeline_dock or self._timeline_widget is not None:
             self._apply_panel_layout(save=False)
         if hasattr(self, "editor"):
@@ -2143,6 +2248,16 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
         self._sync_welcome_state()
         self._update_window_title()
         self.reload_tree()
+        try:
+            valid_rels = []
+            for dp, dns, fns in os.walk(folder):
+                dns[:] = [d for d in dns if not d.startswith(".")]
+                for fn in fns:
+                    if fn.lower().endswith(".md") and not fn.startswith("."):
+                        valid_rels.append(os.path.relpath(os.path.join(dp, fn), folder))
+            prune_local_cursor_state(folder, valid_rels)
+        except Exception:
+            pass
         if self._show_timeline_dock and self.panel_layout.get("timeline") == "bottom":
             self._mount_bottom_timeline(select_tab=False)
         self.refresh_bottom_bar()
@@ -2264,13 +2379,34 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
     def toggle_typewriter_mode(self, checked):
         self.typewriter_mode = bool(checked)
         save_cfg({"typewriter_mode": self.typewriter_mode})
+        self._update_typewriter_margins()
         if self.typewriter_mode:
-            self._apply_typewriter_scroll()
+            QTimer.singleShot(0, self._apply_typewriter_scroll)
         self.show_toast("Typewriter Scrolling ON" if self.typewriter_mode else "Typewriter Scrolling OFF")
+
+    def _update_typewriter_margins(self):
+        if not hasattr(self, "editor"):
+            return
+        vp_h = self.editor.viewport().height()
+        pad = max(0, vp_h // 2) if (self.typewriter_mode and vp_h > 0) else 0
+        doc = self.editor.document()
+        rf = doc.rootFrame()
+        fmt = rf.frameFormat()
+        if int(round(fmt.topMargin())) == pad and int(round(fmt.bottomMargin())) == pad:
+            return
+        prev_loading = self._loading
+        self._loading = True
+        try:
+            fmt.setTopMargin(pad)
+            fmt.setBottomMargin(pad)
+            rf.setFrameFormat(fmt)
+        finally:
+            self._loading = prev_loading
 
     def _apply_typewriter_scroll(self):
         if not self.typewriter_mode or self._loading:
             return
+        self._update_typewriter_margins()
         sb = self.editor.verticalScrollBar()
         vp_h = self.editor.viewport().height()
         if vp_h <= 0:
@@ -2278,6 +2414,64 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
         cy = self.editor.cursorRect().center().y()
         target = sb.value() + (cy - vp_h // 2)
         sb.setValue(max(sb.minimum(), min(sb.maximum(), target)))
+
+    def toggle_calm_focus_bar(self, checked):
+        self.calm_focus_bar = bool(checked)
+        save_cfg({"calm_focus_bar": self.calm_focus_bar})
+        self.refresh_bottom_bar()
+
+    def toggle_delayed_spellcheck(self, checked):
+        self.delayed_spellcheck = bool(checked)
+        save_cfg({"delayed_spellcheck": self.delayed_spellcheck})
+        if hasattr(self, "highlighter"):
+            self.highlighter.delayed_mode = self.delayed_spellcheck
+            self.highlighter.active_block_num = (
+                self.editor.textCursor().blockNumber() if self.delayed_spellcheck else -1
+            )
+            prev_loading = self._loading
+            self._loading = True
+            try:
+                self.highlighter.rehighlightBlock(self.editor.textCursor().block())
+            finally:
+                self._loading = prev_loading
+        self.show_toast("Delayed Spellcheck ON" if self.delayed_spellcheck else "Delayed Spellcheck OFF")
+
+    def toggle_prompt_breadcrumb_on_close(self, checked):
+        self.prompt_breadcrumb_on_close = bool(checked)
+        save_cfg({"prompt_breadcrumb_on_close": self.prompt_breadcrumb_on_close})
+
+    def _on_delayed_spell_cursor_changed(self):
+        if not self.delayed_spellcheck or self._loading or not hasattr(self, "highlighter"):
+            return
+        new_num = self.editor.textCursor().blockNumber()
+        old_num = self._last_spell_block_num
+        if new_num != old_num:
+            self._last_spell_block_num = new_num
+            self.highlighter.active_block_num = new_num
+            if old_num >= 0:
+                old_blk = self.editor.document().findBlockByNumber(old_num)
+                if old_blk.isValid():
+                    prev_loading = self._loading
+                    self._loading = True
+                    try:
+                        self.highlighter.rehighlightBlock(old_blk)
+                    finally:
+                        self._loading = prev_loading
+        self._delayed_spell_timer.start()
+
+    def _flush_delayed_spell_block(self):
+        if not self.delayed_spellcheck or not hasattr(self, "highlighter"):
+            return
+        cur_blk = self.editor.textCursor().block()
+        if not cur_blk.isValid():
+            return
+        self.highlighter.active_block_num = -1
+        prev_loading = self._loading
+        self._loading = True
+        try:
+            self.highlighter.rehighlightBlock(cur_blk)
+        finally:
+            self._loading = prev_loading
 
     def toggle_dim_paragraphs(self, checked):
         self.dim_paragraphs = bool(checked)
@@ -2541,6 +2735,15 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
         os.rename(old_full, new_full)
         self._migrate_sidecar_paths(rel_p, new_rel)
         self.tracker.rename_file_metadata(rel_p, new_rel)
+        try:
+            old_cur = get_local_cursor_pos(self.tracker.root_folder, rel_p)
+            if old_cur:
+                save_local_cursor_pos(self.tracker.root_folder, new_rel, old_cur["line"], old_cur["col"], old_cur["scroll"])
+            old_bc = get_file_breadcrumb(self.tracker.root_folder, rel_p)
+            if old_bc and (old_bc.get("next_step") or old_bc.get("when_where")):
+                save_file_breadcrumb(self.tracker.root_folder, new_rel, old_bc.get("next_step", ""), old_bc.get("when_where", ""))
+        except Exception:
+            pass
         if rel_p == self.current_rel_path:
             self.current_rel_path = new_rel
             self.current_full_path = new_full
@@ -3074,8 +3277,53 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
             self.tracker.root_folder,
             get_active_text=lambda: self.editor.toPlainText(),
             theme=THEMES[self.current_theme],
+            on_insert_text=self._insert_text_from_ttrpg_tools,
         )
         self._campaign_tools_dlg.show()
+
+    def _insert_text_from_ttrpg_tools(self, text):
+        if not text:
+            return
+        cur = self.editor.textCursor()
+        cur.insertText(text)
+        self.editor.setTextCursor(cur)
+        self.show_toast("Inserted roll result into note")
+
+    def toggle_player_view(self, checked):
+        self._player_view_mode = bool(checked)
+        if hasattr(self, "gm_player_view_btn"):
+            self.gm_player_view_btn.blockSignals(True)
+            self.gm_player_view_btn.setChecked(self._player_view_mode)
+            self.gm_player_view_btn.setText("Player View: ON" if self._player_view_mode else "Player View")
+            self.gm_player_view_btn.blockSignals(False)
+        if self._read_mode:
+            self._refresh_read_preview()
+
+    def copy_as_player_handout(self):
+        cur = self.editor.textCursor()
+        raw = cur.selectedText().replace("\u2029", "\n") if cur.hasSelection() else self.editor.toPlainText()
+        if not raw.strip():
+            self.show_toast("Nothing to copy as player handout.")
+            return ""
+        cleaned = strip_gm_blocks(raw).strip()
+        QApplication.clipboard().setText(cleaned)
+        self.show_toast("Copied player handout (GM secrets stripped)")
+        return cleaned
+
+    def send_statblock_to_combat(self):
+        if not self.tracker:
+            self.show_toast("Open a campaign folder first.")
+            return None
+        cur = self.editor.textCursor()
+        raw = cur.selectedText().replace("\u2029", "\n") if cur.hasSelection() else self.editor.toPlainText()
+        if not raw.strip():
+            self.show_toast("Open a statblock note or select text first.")
+            return None
+        self.open_campaign_tools()
+        entry = self._campaign_tools_dlg.add_combatant_from_statblock(raw)
+        if entry:
+            self.show_toast(f"Added {entry['name']} (AC {entry['ac']}, HP {entry['hp']}) to Combat Tracker")
+        return entry
 
     def insert_ttrpg_template(self, tpl_name):
         body = TTRPG_TEMPLATES.get(tpl_name, "")
@@ -3209,6 +3457,22 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
             self._apply_paragraph_dimming()
         self.tracker.record_keystroke()
         self._update_wikilink_completer()
+        # Check micro-start word target or post-sprint bonus words
+        ch_w = count_words(self.editor.toPlainText(), exclude_references=(self.app_mode in ("uni", "research")), exclude_cover=(self.app_mode in ("uni", "research")))
+        if self._sprint_pending_finish:
+            if ch_w > self._sprint_start_doc_words:
+                self._sprint_bonus_words = max(0, ch_w - self._sprint_finish_words)
+            cur_text = cur_ed.block().text()
+            pos_in_blk = cur_ed.positionInBlock()
+            if 0 < pos_in_blk <= len(cur_text) and cur_text[pos_in_blk - 1] in ".!?":
+                self._present_sprint_complete_banner()
+        elif self._sprint_banner_active and hasattr(self, "sprint_complete_banner") and self.sprint_complete_banner.isVisible():
+            self._sprint_bonus_words = max(0, ch_w - self._sprint_finish_words)
+            self._update_sprint_banner_text()
+        if self.tracker.sprint_active and self._micro_start_target_words > 0:
+            gained = max(0, ch_w - self._sprint_start_doc_words)
+            if gained >= self._micro_start_target_words:
+                self._complete_micro_start_words(gained)
         if self.autosave_idle_seconds > 0:
             self.idle_save_timer.start()
 
@@ -3270,6 +3534,15 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
     def _auto_save_if_dirty(self):
         if self.is_dirty:
             self.save_current_chapter()
+        if self.tracker and self.current_rel_path:
+            cur = self.editor.textCursor()
+            save_local_cursor_pos(
+                self.tracker.root_folder,
+                self.current_rel_path,
+                cur.blockNumber() + 1,
+                cur.positionInBlock(),
+                self.editor.verticalScrollBar().value(),
+            )
 
     def _check_external_file_change(self, before_save=False):
         if not self.tracker or not self.current_full_path or not os.path.isfile(self.current_full_path):
@@ -3352,7 +3625,7 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
             self._current_file_mtime = None
         if hasattr(self, "ext_change_bar"):
             self.ext_change_bar.setVisible(False)
-        wc = count_words(text, exclude_references=(self.app_mode == "uni"), exclude_cover=(self.app_mode == "uni"))
+        wc = count_words(text, exclude_references=(self.app_mode in ("uni", "research")), exclude_cover=(self.app_mode in ("uni", "research")))
         self.tracker.update_chapter_words(self.current_rel_path, wc)
         self.last_saved_str = datetime.datetime.now().strftime("%H:%M:%S")
         self._update_tree_row_words(self.current_rel_path, wc)
@@ -3470,43 +3743,68 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
     def refresh_bottom_bar(self):
         if not self.tracker:
             return
+        ch_words = count_words(self.editor.toPlainText(), exclude_references=(self.app_mode in ("uni", "research")), exclude_cover=(self.app_mode in ("uni", "research"))) if self.current_rel_path else 0
         if self.tracker.tick_sprint():
             self.sprint_btn.setText("Start Sprint")
             self.sprint_bar.setVisible(False)
-            mins = int(round(self.tracker.sprint_total_secs / 60.0))
-            QApplication.beep()
-            QMessageBox.information(self, "Sprint Complete!", f"Time's up! ({mins} min sprint)" + chr(10) + f"Words written: {self.tracker.sprint_words:,}")
-        ch_words = count_words(self.editor.toPlainText(), exclude_references=(self.app_mode == "uni"), exclude_cover=(self.app_mode == "uni")) if self.current_rel_path else 0
+            self._sprint_pending_finish = True
+            self._sprint_finish_mins = int(round(self.tracker.sprint_total_secs / 60.0))
+            self._sprint_finish_words = ch_words
+            self._sprint_bonus_words = 0
+            self._micro_start_target_words = 0
+            if self.tracker.seconds_since_last_keystroke() >= 3.0:
+                self._present_sprint_complete_banner()
+        elif self._sprint_pending_finish and self.tracker.seconds_since_last_keystroke() >= 3.0:
+            self._present_sprint_complete_banner()
         s = self.tracker.get_summary_stats(self.current_rel_path, ch_words)
         tag = "  [PAUSED]" if self.tracker.is_paused else ("  [IDLE]" if self.tracker.is_idle_paused() else "")
         pace = f"  |  {s['pace_wph']:,} wph" if s["pace_wph"] > 0 else ""
         t_goal_m = s["daily_time_goal_mins"]
         time_str = f"  |  Time: {format_duration(s['today_secs'])}/{t_goal_m}m" if t_goal_m > 0 else f"  |  Time: {format_duration(s['today_secs'])}"
+        t = THEMES[self.current_theme]
+        is_light_theme = QColor(t["bg_main"]).lightness() > 128
+        amber_col = "#b45309" if is_light_theme else "#f9e2af"
         if self.tracker.sprint_active:
             rem = int(max(0, self.tracker.sprint_remaining_secs))
             tot = int(max(1, self.tracker.sprint_total_secs))
             mm, ss = divmod(rem, 60)
             self.sprint_bar.setMaximum(tot)
-            self.sprint_bar.setValue(max(0, tot - rem))
-            self.sprint_bar.setFormat(f"SPRINT:  {mm:02d}:{ss:02d} remaining   •   +{self.tracker.sprint_words:,} words written")
+            # Calm visual drain bar: shrinks from full -> empty, soft amber in final 20%
+            self.sprint_bar.setValue(rem)
+            bar_chunk = amber_col if (rem / float(tot)) <= 0.20 else t["accent"]
+            self.sprint_bar.setStyleSheet(
+                f"QProgressBar {{ background-color: {t['bg_bar']}; border: 1px solid {t['border']}; border-radius: 5px; "
+                f"text-align: center; color: {t['text']}; font-size: 11px; font-weight: bold; }} "
+                f"QProgressBar::chunk {{ background-color: {bar_chunk}; border-radius: 4px; }}"
+            )
+            if self._micro_start_target_words > 0:
+                gained = max(0, ch_words - self._sprint_start_doc_words)
+                self.sprint_bar.setFormat(f"WARM-UP:  {gained:,}/{self._micro_start_target_words:,}w   •   {mm:02d}:{ss:02d} left")
+            else:
+                self.sprint_bar.setFormat(f"SPRINT:  {mm:02d}:{ss:02d} remaining   •   +{self.tracker.sprint_words:,} words written")
             self.sprint_bar.setVisible(True)
         else:
             self.sprint_bar.setVisible(False)
-        t = THEMES[self.current_theme]
         self._update_save_dot()
+        calm_hide_nums = bool(self.focus_mode and self.calm_focus_bar)
+        self.stats_label.setVisible(not calm_hide_nums)
         if hasattr(self, "daily_goal_bar"):
             dg = s["daily_goal"]
-            show_dg = dg > 0 and self.width() >= 900
+            show_dg = dg > 0 and (calm_hide_nums or self.width() >= 900)
             self.daily_goal_bar.setVisible(show_dg)
             if show_dg:
                 self.daily_goal_bar.setMaximum(dg)
                 self.daily_goal_bar.setValue(min(dg, s["today_words"]))
                 pct = int(round(100.0 * s["today_words"] / max(1, dg)))
-                self.daily_goal_bar.setToolTip(f"Daily goal: {s['today_words']:,} / {dg:,} words ({pct}%)")
+                self.daily_goal_bar.setToolTip(
+                    f"Daily goal: {s['today_words']:,} / {dg:,} words ({pct}%)\n{self.stats_label.text()}"
+                    if calm_hide_nums else
+                    f"Daily goal: {s['today_words']:,} / {dg:,} words ({pct}%)"
+                )
         if self.spotify_bar is not None and self.spotify_bar._last_state:
             st_sp = self.spotify_bar._last_state
             has_media = not (st_sp.get("status") == "Stopped" and not st_sp.get("title"))
-            self.spotify_bar.setVisible(self.show_spotify_bar and has_media and self.width() >= 960)
+            self.spotify_bar.setVisible(self.show_spotify_bar and has_media and (self.focus_mode or self.width() >= 960))
         if self.app_mode == "uni":
             if self.current_rel_path and self.tracker.is_lecture_note(self.current_rel_path):
                 self.stats_label.setStyleSheet(f"font-weight: bold; color: {t['text']}; padding: 4px 8px;")
@@ -3516,13 +3814,17 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
                 cap = self.tracker.get_word_cap(self.current_rel_path) if self.current_rel_path else 0
                 due = self.tracker.get_due_countdown(self.current_rel_path) if self.current_rel_path else ""
                 pace_info = self.tracker.get_due_pace(self.current_rel_path, ch_words) if self.current_rel_path else None
+                unchecked = len(self._get_current_unchecked_chunks())
+                sess_info = self.tracker.get_sessions_left(self.current_rel_path, ch_words, unchecked_chunks=unchecked) if self.current_rel_path else {"label": ""}
+                sess_part = f" • {sess_info['label']}" if sess_info.get("label") else ""
                 pace_due = f" • {pace_info['words_per_day']:,}w/d needed" if (pace_info and pace_info["words_per_day"] > 0) else ""
-                due_part = f" ({due}{pace_due})" if due else ""
+                due_part = f" ({due}{pace_due}{sess_part})" if due else (f" ({sess_info['label']})" if sess_info.get("label") else "")
                 if cap > 0 and self.current_rel_path:
                     low_ok, high_ok = int(round(cap * 0.90)), int(round(cap * 1.10))
                     if ch_words > high_ok:
-                        cap_str = f"Essay: {ch_words:,}/{cap:,}w [Safe: {low_ok:,}–{high_ok:,}] OVER +10% by +{ch_words - high_ok:,}w!{due_part}"
-                        self.stats_label.setStyleSheet("font-weight: bold; color: #f38ba8; padding: 4px 8px;")
+                        over_pct = int(round(((ch_words - cap) / float(max(1, cap))) * 100))
+                        cap_str = f"Essay: {ch_words:,}/{cap:,}w (+{over_pct}% over cap — trim when editing){due_part}"
+                        self.stats_label.setStyleSheet(f"font-weight: bold; color: {amber_col}; padding: 4px 8px;")
                     elif ch_words > cap:
                         cap_str = f"Essay: {ch_words:,}/{cap:,}w [Safe: {low_ok:,}–{high_ok:,}] (+{ch_words - cap:,}w in +10% buffer){due_part}"
                         self.stats_label.setStyleSheet(f"font-weight: bold; color: {t['accent']}; padding: 4px 8px;")
@@ -3541,8 +3843,9 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
             self.stats_label.setText(f"Session: {ch_words:,}w  |  Campaign: {s['book_total']:,}w  |  Today: {s['today_words']:,}w{time_str}{pace}{tag}" + (f"  |  Saved {self.last_saved_str}" if self.last_saved_str else ""))
         elif self.app_mode == "journal":
             st = self._get_app_streak_stats()
+            month_days = st.get("days_written_this_month", 0)
             self.stats_label.setStyleSheet(f"font-weight: bold; color: {t['text']}; padding: 4px 8px;")
-            self.stats_label.setText(f"Entry: {ch_words:,}w  |  Streak: {st['current_streak']}d (Best: {st['longest_streak']}d)  |  Today: {s['today_words']:,}w{time_str}{tag}" + (f"  |  Saved {self.last_saved_str}" if self.last_saved_str else ""))
+            self.stats_label.setText(f"Entry: {ch_words:,}w  |  Streak: {st['current_streak']}d ({month_days}d this month)  |  Today: {s['today_words']:,}w{time_str}{tag}" + (f"  |  Saved {self.last_saved_str}" if self.last_saved_str else ""))
         elif self.app_mode == "screenplay":
             sc_mins = round(ch_words / 220.0, 1)
             tot_mins = int(round(s["book_total"] / 220.0))
@@ -3552,15 +3855,49 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
             cap = self.tracker.get_word_cap(self.current_rel_path) if self.current_rel_path else 0
             if cap > 0 and self.current_rel_path:
                 lo, hi = int(round(cap * 0.90)), int(round(cap * 1.10))
-                col = "#f38ba8" if ch_words > hi else (t["accent"] if ch_words > cap else ("#a6e3a1" if ch_words >= lo else t["text"]))
+                col = amber_col if ch_words > hi else (t["accent"] if ch_words > cap else ("#a6e3a1" if ch_words >= lo else t["text"]))
+                if ch_words > hi:
+                    over_pct = int(round(((ch_words - cap) / float(max(1, cap))) * 100))
+                    st_txt = f"Story: {ch_words:,}/{cap:,}w (+{over_pct}% over cap — trim when editing)  |  Today: {s['today_words']:,}w{time_str}{tag}"
+                else:
+                    st_txt = f"Story: {ch_words:,}/{cap:,}w [Safe: {lo:,}–{hi:,}]  |  Today: {s['today_words']:,}w{time_str}{tag}"
                 self.stats_label.setStyleSheet(f"font-weight: bold; color: {col}; padding: 4px 8px;")
-                self.stats_label.setText(f"Story: {ch_words:,}/{cap:,}w [Safe: {lo:,}–{hi:,}]  |  Today: {s['today_words']:,}w{time_str}{tag}")
+                self.stats_label.setText(st_txt)
             else:
                 self.stats_label.setStyleSheet(f"font-weight: bold; color: {t['text']}; padding: 4px 8px;")
                 self.stats_label.setText(f"Story: {ch_words:,}w  |  Collection: {s['book_total']:,}w  |  Today: {s['today_words']:,}w{time_str}{tag}")
         elif self.app_mode == "research":
-            self.stats_label.setStyleSheet(f"font-weight: bold; color: {t['text']}; padding: 4px 8px;")
-            self.stats_label.setText(f"Section: {ch_words:,}w  |  Project: {s['book_total']:,}w  |  Today: {s['today_words']:,}w{time_str}{pace}{tag}")
+            cap = self.tracker.get_word_cap(self.current_rel_path) if self.current_rel_path else 0
+            due = self.tracker.get_due_countdown(self.current_rel_path) if self.current_rel_path else ""
+            pace_info = self.tracker.get_due_pace(self.current_rel_path, ch_words) if self.current_rel_path else None
+            unchecked = len(self._get_current_unchecked_chunks())
+            sess_info = self.tracker.get_sessions_left(self.current_rel_path, ch_words, unchecked_chunks=unchecked) if self.current_rel_path else {"label": ""}
+            sess_part = f" • {sess_info['label']}" if sess_info.get("label") else ""
+            pace_due = f" • {pace_info['words_per_day']:,}w/d needed" if (pace_info and pace_info["words_per_day"] > 0) else ""
+            due_part = f" ({due}{pace_due}{sess_part})" if due else (f" ({sess_info['label']})" if sess_info.get("label") else "")
+            if (cap > 0 or due) and self.current_rel_path:
+                if cap > 0:
+                    low_ok, high_ok = int(round(cap * 0.90)), int(round(cap * 1.10))
+                    if ch_words > high_ok:
+                        over_pct = int(round(((ch_words - cap) / float(max(1, cap))) * 100))
+                        sec_str = f"Section: {ch_words:,}/{cap:,}w (+{over_pct}% over cap — trim when editing){due_part}"
+                        self.stats_label.setStyleSheet(f"font-weight: bold; color: {amber_col}; padding: 4px 8px;")
+                    elif ch_words > cap:
+                        sec_str = f"Section: {ch_words:,}/{cap:,}w [Safe: {low_ok:,}–{high_ok:,}] (+{ch_words - cap:,}w in +10% buffer){due_part}"
+                        self.stats_label.setStyleSheet(f"font-weight: bold; color: {t['accent']}; padding: 4px 8px;")
+                    elif ch_words >= low_ok:
+                        sec_str = f"Section: {ch_words:,}/{cap:,}w [In ±10% Safe Zone: {low_ok:,}–{high_ok:,}]{due_part}"
+                        self.stats_label.setStyleSheet("font-weight: bold; color: #a6e3a1; padding: 4px 8px;")
+                    else:
+                        sec_str = f"Section: {ch_words:,}/{cap:,}w [Safe: {low_ok:,}–{high_ok:,}] ({low_ok - ch_words:,}w to -10% min){due_part}"
+                        self.stats_label.setStyleSheet(f"font-weight: bold; color: {t['text']}; padding: 4px 8px;")
+                else:
+                    sec_str = f"Section: {ch_words:,}w{due_part}"
+                    self.stats_label.setStyleSheet(f"font-weight: bold; color: {t['text']}; padding: 4px 8px;")
+                self.stats_label.setText(f"{sec_str}  |  Project: {s['book_total']:,}w  |  Today: {s['today_words']:,}w{time_str}{pace}{tag}")
+            else:
+                self.stats_label.setStyleSheet(f"font-weight: bold; color: {t['text']}; padding: 4px 8px;")
+                self.stats_label.setText(f"Section: {ch_words:,}w  |  Project: {s['book_total']:,}w  |  Today: {s['today_words']:,}w{time_str}{pace}{tag}")
         elif self.app_mode == "poetry":
             raw_txt = self.editor.toPlainText() if self.current_rel_path else ""
             lines_c = sum(1 for ln in raw_txt.splitlines() if ln.strip())
@@ -3670,7 +4007,7 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
                     chapter_rel=self.current_rel_path or "", page_size_name=dlg.page_combo.currentText(),
                     page_breaks=dlg.breaks_chk.isChecked(), include_headings=dlg.headings_chk.isChecked(),
                     academic_style=dlg.academic_chk.isChecked(),
-                    references_text=self.note_editors["general"].toPlainText() if self.app_mode == "uni" else "",
+                    references_text=self.note_editors["general"].toPlainText() if self.app_mode in ("uni", "research") else "",
                     massey_meta=meta, text_styles=self.text_styles,
                     book_paragraph_style=self.book_paragraph_style,
                     strip_gm=dlg.handout_chk.isChecked(),
@@ -3706,8 +4043,12 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
     def _get_app_streak_stats(self):
         extra = self._known_project_folders()
         if self.tracker:
-            return self.tracker.get_streak_stats(min_words=self.streak_min_words, extra_folders=extra)
-        return get_app_wide_streak_stats(extra, min_words=self.streak_min_words)
+            return self.tracker.get_streak_stats(
+                min_words=self.streak_min_words, extra_folders=extra, grace_days_per_week=self.streak_grace_days
+            )
+        return get_app_wide_streak_stats(
+            extra, min_words=self.streak_min_words, grace_days_per_week=self.streak_grace_days
+        )
 
     def edit_goals(self):
         if not self.tracker:
@@ -3719,11 +4060,13 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
             book_goal=self.tracker.data.get("book_goal", 100000),
             writing_days=self.tracker.data.get("writing_days_per_week", 5),
             streak_min_words=self.streak_min_words,
+            grace_days_per_week=self.streak_grace_days,
         )
         if dlg.exec() == QDialog.Accepted:
             d, w, b, wd, smin = dlg.get_values()
             self.streak_min_words = max(1, int(smin))
-            save_cfg({"streak_min_words": self.streak_min_words})
+            self.streak_grace_days = dlg.get_grace_days()
+            save_cfg({"streak_min_words": self.streak_min_words, "streak_grace_days": self.streak_grace_days})
             self.tracker.set_goals(d, w, b, writing_days=wd)
             self.refresh_bottom_bar()
 
@@ -3756,13 +4099,91 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
             self.tracker.stop_sprint()
             self.sprint_btn.setText("Start Sprint")
             self.sprint_bar.setVisible(False)
+            self._micro_start_target_words = 0
+            self._micro_start_mode = ""
+            self._sprint_pending_finish = False
             self.refresh_bottom_bar()
             return
-        mins, ok = QInputDialog.getInt(self, "Start Sprint", "Sprint duration (minutes):", 25, 1, 240)
-        if ok:
-            self.tracker.start_sprint(mins)
+        dlg = StartSprintDialog(last_minutes=self._last_sprint_mins, chime_default=self._sprint_chime_enabled, parent=self)
+        if dlg.exec() == QDialog.Accepted:
+            sel = dlg.selection()
+            self._sprint_chime_enabled = bool(sel["chime"])
+            self._last_sprint_mins = int(sel["minutes"])
+            self._micro_start_mode = sel["mode"]
+            self._micro_start_target_words = int(sel["target_words"])
+            self._sprint_parked_count = 0
+            self._sprint_pending_finish = False
+            self._sprint_banner_active = False
+            self._sprint_bonus_words = 0
+            ch_w = count_words(self.editor.toPlainText(), exclude_references=(self.app_mode in ("uni", "research")), exclude_cover=(self.app_mode in ("uni", "research"))) if self.current_rel_path else 0
+            self._sprint_start_doc_words = ch_w
+            save_cfg({"sprint_chime_enabled": self._sprint_chime_enabled, "last_sprint_mins": self._last_sprint_mins})
+            self.tracker.start_sprint(sel["minutes"])
             self.sprint_btn.setText("Stop Sprint")
+            if hasattr(self, "sprint_complete_banner"):
+                self.sprint_complete_banner.setVisible(False)
             self.refresh_bottom_bar()
+
+    def _complete_micro_start_words(self, gained):
+        target = self._micro_start_target_words
+        self.tracker.stop_sprint()
+        self.sprint_btn.setText("Start Sprint")
+        self.sprint_bar.setVisible(False)
+        self._micro_start_target_words = 0
+        self._sprint_finish_words = count_words(self.editor.toPlainText(), exclude_references=(self.app_mode in ("uni", "research")), exclude_cover=(self.app_mode in ("uni", "research"))) if self.current_rel_path else 0
+        self._sprint_bonus_words = 0
+        self._sprint_banner_active = True
+        if self._sprint_chime_enabled:
+            QApplication.beep()
+        if hasattr(self, "sprint_complete_banner"):
+            self.sprint_complete_banner.show_summary(
+                f"Warm-up complete — {target}w reached ({gained:,}w written)!",
+                bonus_words=0,
+                parked_count=self._sprint_parked_count,
+                show_keep_going=True,
+            )
+
+    def _present_sprint_complete_banner(self):
+        self._sprint_pending_finish = False
+        self._sprint_banner_active = True
+        if self._sprint_chime_enabled:
+            QApplication.beep()
+        self._update_sprint_banner_text()
+
+    def _update_sprint_banner_text(self):
+        if not hasattr(self, "sprint_complete_banner"):
+            return
+        if self._micro_start_mode == "micro_time":
+            headline = f"Warm-up complete — 2 minutes done (+{self.tracker.sprint_words:,}w written)"
+            show_keep = True
+        else:
+            headline = f"Sprint complete ({self._sprint_finish_mins} min) — +{self.tracker.sprint_words:,}w written"
+            show_keep = False
+        self.sprint_complete_banner.show_summary(
+            headline,
+            bonus_words=self._sprint_bonus_words,
+            parked_count=self._sprint_parked_count,
+            show_keep_going=show_keep,
+        )
+
+    def _keep_going_after_micro_start(self):
+        if not self.tracker:
+            return
+        if hasattr(self, "sprint_complete_banner"):
+            self.sprint_complete_banner.setVisible(False)
+        self._sprint_banner_active = False
+        self._micro_start_mode = "timed"
+        self._micro_start_target_words = 0
+        self.tracker.start_sprint(self._last_sprint_mins)
+        self.sprint_btn.setText("Stop Sprint")
+        self.refresh_bottom_bar()
+
+    def _dismiss_sprint_banner(self):
+        self._sprint_banner_active = False
+        self._sprint_pending_finish = False
+        self._sprint_bonus_words = 0
+        if hasattr(self, "sprint_complete_banner"):
+            self.sprint_complete_banner.setVisible(False)
 
     def configure_idle_timeout(self):
         val, ok = QInputDialog.getDouble(self, "Idle Timeout", "Pause timer after inactivity (seconds):", self.idle_timeout_seconds, 1.0, 600.0, 0)
@@ -3783,19 +4204,21 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
     def show_detailed_stats(self):
         if not self.tracker:
             return
-        ch_w = count_words(self.editor.toPlainText(), exclude_references=(self.app_mode == "uni"), exclude_cover=(self.app_mode == "uni")) if self.current_rel_path else 0
+        ch_w = count_words(self.editor.toPlainText(), exclude_references=(self.app_mode in ("uni", "research")), exclude_cover=(self.app_mode in ("uni", "research"))) if self.current_rel_path else 0
         s = self.tracker.get_summary_stats(self.current_rel_path, ch_w)
         st = self._get_app_streak_stats()
         rt = format_reading_time(ch_w)
         rt_line = f"\nCurrent Document: {ch_w:,} words ({rt})" if (self.current_rel_path and rt) else ""
+        hint_line = f"\n{st['fresh_start_hint']}" if st.get("fresh_start_hint") else ""
         msg = (
             f"Book: {s['book_total']:,}/{s['book_goal']:,} ({s['book_pct']:.1f}%){rt_line}\n"
             f"Today: {s['today_words']:,}w ({format_duration(s['today_secs'])}) | Week: {s['week_words']:,}w | Month: {s['month_words']:,}w\n"
+            f"Days written this month: {st.get('days_written_this_month', 0)}\n"
             f"Schedule: {s['writing_days_per_week']} days/week ({s['target_words_per_writing_day']:,}w/writing day)\n"
-            f"App-Wide Streak: {st['current_streak']}d current  |  {st['longest_streak']}d longest  |  {st['active_days']} active day(s) (≥{st['min_words']:,}w/day across {st.get('project_count', 1)} project(s))\n"
+            f"App-Wide Streak: {st['current_streak']}d current  |  {st['longest_streak']}d longest  |  {st['active_days']} active day(s) (≥{st['min_words']:,}w/day across {st.get('project_count', 1)} project(s)){hint_line}\n"
             f"Est. Finish (actual): {s['est_date_actual'] or 'N/A'}  |  Est. Finish (goal): {s['est_date_goal'] or 'N/A'}"
         )
-        if self.app_mode == "uni" and self.current_rel_path:
+        if self.app_mode in ("uni", "research") and self.current_rel_path:
             p = self.tracker.get_due_pace(self.current_rel_path, ch_w)
             if p:
                 if p.get("writing_days_per_week", 7) < 7 and p.get("writing_days_left", 0) > 0:
@@ -3820,6 +4243,7 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
         streak_lbl = QLabel(
             f"App-Wide Streak: {st['current_streak']} day(s)   •   "
             f"Longest: {st['longest_streak']} day(s)   •   "
+            f"Days This Month: {st.get('days_written_this_month', 0)}   •   "
             f"Active Days: {st['active_days']} (≥{st['min_words']:,}w/day across {st.get('project_count', 1)} project(s))"
         )
         streak_lbl.setStyleSheet(f"font-weight: bold; color: {t['accent']}; padding: 4px 2px;")
@@ -4099,6 +4523,8 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self._update_responsive_panels()
+        if getattr(self, "typewriter_mode", False):
+            self._update_typewriter_margins()
 
 
     def configure_typography(self):
@@ -4133,7 +4559,7 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
     def _insert_from_source_library(self, insert_text, apa_ref):
         if insert_text:
             self.editor.insertPlainText(insert_text)
-        if apa_ref and self.app_mode == "uni":
+        if apa_ref and self.app_mode in ("uni", "research"):
             ref_ed = self.note_editors.get("general")
             if ref_ed is not None:
                 cur_refs = ref_ed.toPlainText().strip()
@@ -4263,7 +4689,7 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
             self,
             title,
             txt,
-            academic_mode=(self.app_mode == "uni"),
+            academic_mode=(self.app_mode in ("uni", "research")),
             on_jump_line=self._jump_to_current_line,
             on_send_antigravity=self.open_antigravity_review,
         ).exec()
@@ -4323,7 +4749,7 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
             txt,
             notes_dict=notes_dict,
             chapter_note=ch_note,
-            is_uni=(self.app_mode == "uni"),
+            is_uni=(self.app_mode in ("uni", "research")),
             on_save_note_callback=_append_note,
             arcs=arcs,
             default_scope=default_scope,
@@ -4436,12 +4862,24 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
         self.refresh_bottom_bar()
         self.show_toast("Refreshed")
 
-    def _open_chapter_rel(self, rel_p, restore_line=0, restore_scroll=0):
+    def _open_chapter_rel(self, rel_p, restore_line=0, restore_scroll=0, restore_col=0):
         if not self.tracker:
             return
         full_p = os.path.join(self.tracker.root_folder, rel_p)
         if not os.path.isfile(full_p):
             return
+        prev_rel = self.current_rel_path
+        if prev_rel and prev_rel != rel_p:
+            cur_prev = self.editor.textCursor()
+            save_local_cursor_pos(
+                self.tracker.root_folder,
+                prev_rel,
+                cur_prev.blockNumber() + 1,
+                cur_prev.positionInBlock(),
+                self.editor.verticalScrollBar().value(),
+            )
+            if self.prompt_breadcrumb_on_close and self.isVisible():
+                self._prompt_breadcrumb_for_rel(prev_rel, self.editor.toPlainText(), cur_prev.blockNumber() + 1)
         self.save_current_chapter()
         self.save_chapter_note()
         self.current_rel_path = rel_p
@@ -4485,6 +4923,7 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
         self._loading = False
         self.is_dirty = False
         self._sync_all_block_alignments()
+        self._update_typewriter_margins()
         self._sync_format_bar()
         self._refresh_doc_outline()
         if self._read_mode:
@@ -4504,20 +4943,37 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
                 break
             for j in range(it.childCount()):
                 stack.append(it.child(j))
+        # Fall back to per-file local cursor memory when caller didn't request an explicit jump
+        saved_cur = None
+        if restore_line <= 0 and restore_scroll <= 0:
+            saved_cur = get_local_cursor_pos(self.tracker.root_folder, rel_p)
+            if saved_cur:
+                restore_line = saved_cur["line"]
+                restore_col = saved_cur["col"]
+                restore_scroll = saved_cur["scroll"]
         if restore_line > 0 or restore_scroll > 0:
-            def _restore():
-                if restore_line > 0:
-                    blk = self.editor.document().findBlockByNumber(max(0, restore_line - 1))
+            def _restore(rl=restore_line, rc=restore_col, rs=restore_scroll):
+                doc = self.editor.document()
+                if rl > 0:
+                    clamped_line = max(0, min(max(0, doc.blockCount() - 1), rl - 1))
+                    blk = doc.findBlockByNumber(clamped_line)
                     if blk.isValid():
                         cur = QTextCursor(blk)
-                        if restore_scroll == 0:
-                            cur.movePosition(QTextCursor.EndOfBlock, QTextCursor.KeepAnchor)
+                        if rc > 0:
+                            clamped_col = max(0, min(len(blk.text()), rc))
+                            if clamped_col > 0:
+                                cur.movePosition(QTextCursor.Right, QTextCursor.MoveAnchor, clamped_col)
                         self.editor.setTextCursor(cur)
-                        self.editor.ensureCursorVisible()
+                        if self.typewriter_mode:
+                            self._apply_typewriter_scroll()
+                        else:
+                            self.editor.ensureCursorVisible()
                         self.editor.setFocus()
-                if restore_scroll > 0:
-                    self.editor.verticalScrollBar().setValue(restore_scroll)
+                if rs > 0 and not self.typewriter_mode:
+                    sb = self.editor.verticalScrollBar()
+                    sb.setValue(max(sb.minimum(), min(sb.maximum(), rs)))
             QTimer.singleShot(0, _restore)
+        self._refresh_reentry_banner(rel_p, content, saved_line=max(1, restore_line))
         if not self._switching_tab and 0 <= self._active_tab_idx < len(self.workspace_sessions):
             self._capture_active_tab_state()
             self._refresh_workspace_tab_ui(self._active_tab_idx)
@@ -4542,33 +4998,33 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
         if not self.tracker:
             return
         self.save_current_chapter()
-        is_uni = self.app_mode == "uni"
-        scope = "chapter" if (is_uni and self.current_rel_path) else "book"
+        is_academic = self.app_mode in ("uni", "research")
+        scope = "chapter" if (self.app_mode == "uni" and self.current_rel_path) else "book"
         md_text = compile_export_markdown(
             self.tracker.root_folder,
             scope=scope,
             chapter_rel=self.current_rel_path or "",
-            academic_style=is_uni,
-            references_text=self.note_editors["general"].toPlainText() if is_uni else "",
+            academic_style=is_academic,
+            references_text=self.note_editors["general"].toPlainText() if is_academic else "",
             massey_meta=load_cfg().get("massey_meta", {}),
         )
-        preview_print(self, md_text, "A4 (Standard)" if is_uni else "A5 (Paperback)", is_uni, text_styles=self.text_styles, book_paragraph_style=self.book_paragraph_style)
+        preview_print(self, md_text, "A4 (Standard)" if is_academic else "A5 (Paperback)", is_academic, text_styles=self.text_styles, book_paragraph_style=self.book_paragraph_style)
 
     def open_print_dialog(self):
         if not self.tracker:
             return
         self.save_current_chapter()
-        is_uni = self.app_mode == "uni"
-        scope = "chapter" if (is_uni and self.current_rel_path) else "book"
+        is_academic = self.app_mode in ("uni", "research")
+        scope = "chapter" if (self.app_mode == "uni" and self.current_rel_path) else "book"
         md_text = compile_export_markdown(
             self.tracker.root_folder,
             scope=scope,
             chapter_rel=self.current_rel_path or "",
-            academic_style=is_uni,
-            references_text=self.note_editors["general"].toPlainText() if is_uni else "",
+            academic_style=is_academic,
+            references_text=self.note_editors["general"].toPlainText() if is_academic else "",
             massey_meta=load_cfg().get("massey_meta", {}),
         )
-        print_document(self, md_text, "A4 (Standard)" if is_uni else "A5 (Paperback)", is_uni, text_styles=self.text_styles, book_paragraph_style=self.book_paragraph_style)
+        print_document(self, md_text, "A4 (Standard)" if is_academic else "A5 (Paperback)", is_academic, text_styles=self.text_styles, book_paragraph_style=self.book_paragraph_style)
 
     def configure_shortcuts(self):
         dlg = ShortcutsDialog(self, self.shortcuts)
@@ -4616,6 +5072,14 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
             ("Continuity & Research Lookup...", "Command", self.open_continuity_lookup),
             ("Story Timeline (Characters & Chapters)...", "Command", self.open_story_timeline),
             ("Insert [[Wiki-Link]] (Ctrl+K)...", "Command", self.open_wiki_link_inserter),
+            ("Insert [[LOOKUP: ...]] Marker", "Command", self.insert_lookup_marker),
+            ("Resolve [[LOOKUP:]] Markers...", "Command", self.open_resolve_lookups_dialog),
+            ("Parking Lot (Quick Capture)...", "Command", self.open_parking_lot_capture),
+            ("Triage Parking Lot...", "Command", self.open_parking_lot_triage),
+            ("Set Next-Step Breadcrumb...", "Command", self.prompt_next_step_breadcrumb),
+            ("Generate Essay Micro-Chunks", "Command", self.generate_uni_essay_chunks),
+            ("Undo", "Command", lambda: self.editor.undo() if hasattr(self, "editor") else None),
+            ("Redo", "Command", lambda: self.editor.redo() if hasattr(self, "editor") else None),
             ("Jump to Last Edit (Ctrl+Shift+Backspace)", "Command", self.jump_to_last_edit),
             ("Search Across Project (Snippets)...", "Command", self.open_project_search),
             ("Import External Files to .md (.docx, .odt, .rtf, .epub, .html, .txt)...", "Command", self.import_external_files),
@@ -4658,11 +5122,22 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
             ("Rename Current Document...", "Command", self.rename_current_item),
             ("Duplicate Current Document", "Command", lambda: self.duplicate_item_by_rel(self.current_rel_path) if self.current_rel_path else None),
             ("Toggle Typewriter Scrolling", "Command", lambda: self.typewriter_act.trigger()),
+            ("Toggle Calm Focus Bar", "Command", lambda: self.calm_focus_bar_act.trigger()),
+            ("Toggle Delayed Spellcheck", "Command", lambda: self.delayed_spell_act.trigger()),
             ("Toggle Smart Punctuation", "Command", lambda: self.smart_punct_act.trigger()),
             ("Zoom In Editor", "Command", lambda: self.zoom_editor(1)),
             ("Zoom Out Editor", "Command", lambda: self.zoom_editor(-1)),
             ("Reset Editor Zoom", "Command", self.reset_editor_zoom),
             ("Toggle Side-by-Side Reference View", "Command", lambda: self.split_view_act.trigger()),
+            *(
+                [
+                    ("GM Toolkit (Dice, Combat, Party, Clocks)...", "Command", self.open_campaign_tools),
+                    ("Copy as Player Handout", "Command", self.copy_as_player_handout),
+                    ("Send Statblock to Combat Tracker", "Command", self.send_statblock_to_combat),
+                ]
+                if self.app_mode == "campaign"
+                else []
+            ),
             ("Writing History & Streak Heatmap...", "Command", self.show_history_window),
             ("Chapter Length Balance...", "Command", self.open_chapter_balance_dialog),
             ("Trash / Restore Deleted Files...", "Command", self.open_trash_dialog),
@@ -4680,6 +5155,11 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
             ("Keyboard Shortcuts...", "Command", self.configure_shortcuts),
             ("Backup to Cloud Now", "Command", lambda: self.run_cloud_backup(False)),
             ("Toggle Focus Mode", "Command", lambda: self.focus_act.trigger()),
+            ("Configure Focus Mode Presets...", "Command", self.open_focus_presets_dialog),
+            *[
+                (f"Focus Preset: {p['name']}", "Command", lambda n=p["name"]: self.select_focus_preset(n))
+                for p in getattr(self, "focus_presets", [])
+            ],
             ("Toggle Fullscreen Window", "Command", lambda: self.fullscreen_act.trigger()),
             ("Full App Refresh (Reload Project, Notes & Theme)", "Command", self.refresh_app),
             ("Preferences (Unified Settings)...", "Command", self.open_preferences),
@@ -4689,6 +5169,38 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
         dlg = CommandPaletteDialog(self, items)
         if dlg.exec() == QDialog.Accepted and dlg.chosen_callback:
             dlg.chosen_callback()
+
+    def _rebuild_focus_presets_menu(self):
+        if not hasattr(self, "focus_preset_menu"):
+            return
+        self.focus_preset_menu.clear()
+        self._focus_preset_actions = {}
+        for p in getattr(self, "focus_presets", []):
+            name = p["name"]
+            act = QAction(name, self, checkable=True, checked=(name == self.active_focus_preset))
+            act.triggered.connect(lambda checked=False, n=name: self.select_focus_preset(n))
+            self.focus_preset_menu.addAction(act)
+            self._focus_preset_actions[name] = act
+        self.focus_preset_menu.addSeparator()
+        self.focus_preset_menu.addAction("Configure Focus Presets...", self.open_focus_presets_dialog)
+
+    def open_focus_presets_dialog(self):
+        dlg = FocusPresetsDialog(self.focus_presets, self.active_focus_preset, list(THEMES.keys()), parent=self)
+        if dlg.exec() == QDialog.Accepted:
+            presets, active_name = dlg.get_result()
+            self.focus_presets = presets
+            self.active_focus_preset = active_name
+            save_cfg({"focus_presets": self.focus_presets, "active_focus_preset": self.active_focus_preset})
+            self._rebuild_focus_presets_menu()
+            if self.focus_mode:
+                if self._pre_focus_state is None:
+                    self._pre_focus_state = self._capture_pre_focus_state()
+                self._apply_focus_preset_live(self._get_active_focus_preset())
+                if getattr(self, "spotify_bar", None) is not None:
+                    self.spotify_bar.set_compact_mode(True)
+                self.refresh_bottom_bar()
+                self._sync_pane_expand_bars()
+            self.show_toast(f"Focus presets saved ({active_name})")
 
     def _rebuild_mode_tools_menu(self):
         m = self.mode_tools_menu
@@ -5101,10 +5613,17 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
     def _update_wiki_nav_ui(self):
         if not hasattr(self, "wiki_nav_bar"):
             return
-        is_wiki_browse = bool(self._read_mode and self.app_mode == "wiki")
-        self.wiki_nav_bar.setVisible(is_wiki_browse)
-        if not is_wiki_browse:
+        is_browse = bool(self._read_mode and self.app_mode in ("wiki", "campaign"))
+        self.wiki_nav_bar.setVisible(is_browse)
+        if not is_browse:
             return
+        is_camp = self.app_mode == "campaign"
+        if hasattr(self, "wiki_home_btn"):
+            self.wiki_home_btn.setVisible(not is_camp)
+        if hasattr(self, "gm_player_view_btn"):
+            self.gm_player_view_btn.setVisible(is_camp)
+        if hasattr(self, "gm_copy_handout_btn"):
+            self.gm_copy_handout_btn.setVisible(is_camp)
         self.wiki_back_btn.setEnabled(bool(self._wiki_nav_back))
         self.wiki_fwd_btn.setEnabled(bool(self._wiki_nav_fwd))
         if self.current_rel_path:
@@ -5242,6 +5761,25 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
             sb.clearMessage()
             return
         from urllib.parse import unquote
+        if raw.startswith("dice:"):
+            from urllib.parse import unquote
+            expr = unquote(raw[len("dice:"):])
+            try:
+                res = roll_dice(expr)
+            except ValueError as err:
+                self.show_toast(str(err))
+                return
+            line = f"{res['expr']}  =>  {res['total']}   ({res['detail']})"
+            if self.tracker:
+                cdata = load_campaign_tools(self.tracker.root_folder)
+                log = cdata.setdefault("roll_log", [])
+                log.insert(0, line)
+                del log[50:]
+                save_campaign_tools(self.tracker.root_folder, cdata)
+                if self._campaign_tools_dlg is not None and self._campaign_tools_dlg.root_folder == self.tracker.root_folder:
+                    self._campaign_tools_dlg.reload_from_disk()
+            self.show_toast(f"Rolled {line}")
+            return
         if raw.startswith("togglechk:"):
             sb.showMessage("Click to toggle checklist item", 3000)
         elif raw.startswith("#fn-"):
@@ -5347,16 +5885,20 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
         t = THEMES[self.current_theme]
         known_pages = None
         backlinks_map = {}
-        if self.app_mode == "wiki" and self.tracker:
+        is_nav_mode = self.app_mode in ("wiki", "campaign")
+        if is_nav_mode and self.tracker:
             known_pages, backlinks_map = self._get_wiki_vault_index(root)
+        if self.app_mode == "campaign" and getattr(self, "_player_view_mode", False):
+            raw_text = strip_gm_blocks(raw_text)
         html_doc = render_markdown_preview_html(
             raw_text,
             root_folder=base_dir or root,
             theme=t,
             existing_pages=known_pages,
-            include_toc=(self.app_mode == "wiki"),
+            include_toc=is_nav_mode,
+            enable_dice_links=(self.app_mode == "campaign"),
         )
-        if self.app_mode == "wiki" and self.tracker and self.current_rel_path:
+        if is_nav_mode and self.tracker and self.current_rel_path:
             import html as _html
             from urllib.parse import quote
             tags = sorted({m.group(1).lower() for m in re.finditer(r"(?:^|\s)#([A-Za-z][A-Za-z0-9_-]{1,32})", raw_text)})
@@ -5396,7 +5938,7 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
         pos = sb.value()
         self.preview_browser.setHtml(html_doc)
         sb.setValue(pos)
-        if self.app_mode == "wiki":
+        if self.app_mode in ("wiki", "campaign"):
             self._update_wiki_nav_ui()
 
 
@@ -5435,6 +5977,25 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
 
     def _on_preview_anchor_clicked(self, url):
         raw = url.toString()
+        if raw.startswith("dice:"):
+            from urllib.parse import unquote
+            expr = unquote(raw[len("dice:"):])
+            try:
+                res = roll_dice(expr)
+            except ValueError as err:
+                self.show_toast(str(err))
+                return
+            line = f"{res['expr']}  =>  {res['total']}   ({res['detail']})"
+            if self.tracker:
+                cdata = load_campaign_tools(self.tracker.root_folder)
+                log = cdata.setdefault("roll_log", [])
+                log.insert(0, line)
+                del log[50:]
+                save_campaign_tools(self.tracker.root_folder, cdata)
+                if self._campaign_tools_dlg is not None and self._campaign_tools_dlg.root_folder == self.tracker.root_folder:
+                    self._campaign_tools_dlg.reload_from_disk()
+            self.show_toast(f"Rolled {line}")
+            return
         if raw.startswith("togglechk:"):
             try:
                 line_idx = int(raw[len("togglechk:"):])
@@ -5466,7 +6027,7 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
         elif raw.startswith("wikilink:"):
             from urllib.parse import unquote
             target = unquote(raw[len("wikilink:"):])
-            if self.app_mode == "wiki" and self._read_mode:
+            if self.app_mode in ("wiki", "campaign") and self._read_mode:
                 hit_rel = self._resolve_wiki_page_rel(target)
                 if hit_rel:
                     self._navigate_wiki_page(hit_rel, push_history=True)
@@ -5767,7 +6328,7 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
                     event.acceptProposedAction()
                     return True
         if hasattr(self, "preview_browser") and obj in (self.preview_browser, self.preview_browser.viewport()) and event.type() == QEvent.MouseButtonRelease:
-            if self.app_mode == "wiki" and self._read_mode:
+            if self.app_mode in ("wiki", "campaign") and self._read_mode:
                 if event.button() == Qt.BackButton:
                     self._wiki_go_back()
                     return True
@@ -6085,7 +6646,20 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
         QApplication.processEvents()
         self.save_current_chapter()
         self.save_notes()
+        if self.tracker and self.current_rel_path:
+            cur_exit = self.editor.textCursor()
+            save_local_cursor_pos(
+                self.tracker.root_folder,
+                self.current_rel_path,
+                cur_exit.blockNumber() + 1,
+                cur_exit.positionInBlock(),
+                self.editor.verticalScrollBar().value(),
+            )
+            if self.prompt_breadcrumb_on_close and self.isVisible():
+                self._prompt_breadcrumb_for_rel(self.current_rel_path, self.editor.toPlainText(), cur_exit.blockNumber() + 1)
         self._save_last_session()
+        if self._ipc_server is not None:
+            self._ipc_server.stop()
         self._capture_active_tab_state()
         self._persist_workspace_tabs()
         if self.tracker:
@@ -6111,6 +6685,208 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
             self._update_worker.wait(500)
         event.accept()
 
+    def _get_current_unchecked_chunks(self):
+        if not self.tracker or not self.current_rel_path:
+            return []
+        notes_txt = ""
+        if self.app_mode == "uni" and "general" in self.note_editors:
+            notes_txt = self.note_editors["general"].toPlainText()
+        elif hasattr(self, "chapter_note_editor"):
+            notes_txt = self.chapter_note_editor.toPlainText()
+        return parse_unchecked_chunks(notes_txt)
+
+    def _refresh_reentry_banner(self, rel_p, content, saved_line=1):
+        if not hasattr(self, "reentry_banner") or not self.tracker or not rel_p:
+            return
+        bc = get_file_breadcrumb(self.tracker.root_folder, rel_p)
+        unchecked = self._get_current_unchecked_chunks()
+        next_step = (bc.get("next_step", "") if bc else "") or (unchecked[0] if unchecked else "")
+        when_where = bc.get("when_where", "") if bc else ""
+        if not next_step and saved_line <= 1:
+            self.reentry_banner.setVisible(False)
+            return
+        ctx_lines, speaker, _sug = extract_reentry_context(content, saved_line)
+        self.reentry_banner.set_content(next_step, context_lines=ctx_lines, speaker=speaker, when_where=when_where)
+
+    def _jump_to_reentry_cursor(self):
+        if not self.tracker or not self.current_rel_path:
+            return
+        cur_info = get_local_cursor_pos(self.tracker.root_folder, self.current_rel_path)
+        doc = self.editor.document()
+        if cur_info:
+            b_idx = max(0, min(max(0, doc.blockCount() - 1), cur_info["line"] - 1))
+            blk = doc.findBlockByNumber(b_idx)
+            if blk.isValid():
+                cur = QTextCursor(blk)
+                c_off = max(0, min(len(blk.text()), cur_info["col"]))
+                if c_off > 0:
+                    cur.movePosition(QTextCursor.Right, QTextCursor.MoveAnchor, c_off)
+                self.editor.setTextCursor(cur)
+        else:
+            cur = self.editor.textCursor()
+            cur.movePosition(QTextCursor.End)
+            self.editor.setTextCursor(cur)
+        if self.typewriter_mode:
+            self._apply_typewriter_scroll()
+        else:
+            self.editor.ensureCursorVisible()
+        self.editor.setFocus()
+        self.reentry_banner.setVisible(False)
+
+    def _prompt_breadcrumb_for_rel(self, rel_p, content, line_num):
+        if not self.tracker or not rel_p:
+            return False
+        existing = get_file_breadcrumb(self.tracker.root_folder, rel_p) or {}
+        _ctx, _spk, suggestion = extract_reentry_context(content, line_num)
+        dlg = QuickBreadcrumbDialog(
+            initial_next=existing.get("next_step") or suggestion,
+            initial_when=existing.get("when_where", ""),
+            parent=self,
+        )
+        if dlg.exec() == QDialog.Accepted:
+            ns, ww = dlg.values()
+            save_file_breadcrumb(self.tracker.root_folder, rel_p, ns, ww)
+            if rel_p == self.current_rel_path:
+                self._refresh_reentry_banner(rel_p, content, saved_line=line_num)
+            return True
+        return False
+
+    def prompt_next_step_breadcrumb(self):
+        if not self.tracker or not self.current_rel_path:
+            QMessageBox.information(self, "Next Tiny Step", "Open a document first.")
+            return
+        cur = self.editor.textCursor()
+        if self._prompt_breadcrumb_for_rel(self.current_rel_path, self.editor.toPlainText(), cur.blockNumber() + 1):
+            self.show_toast("Next step saved")
+
+    def _stop_mid_sentence_breadcrumb(self):
+        if not self.tracker or not self.current_rel_path:
+            return
+        cur = self.editor.textCursor()
+        line_num = cur.blockNumber() + 1
+        save_local_cursor_pos(
+            self.tracker.root_folder,
+            self.current_rel_path,
+            line_num,
+            cur.positionInBlock(),
+            self.editor.verticalScrollBar().value(),
+        )
+        if self._prompt_breadcrumb_for_rel(self.current_rel_path, self.editor.toPlainText(), line_num):
+            self.show_toast("Mid-sentence bookmark saved")
+
+    def open_parking_lot_capture(self):
+        if not self.tracker:
+            QMessageBox.information(self, "Parking Lot", "Open a project folder first.")
+            return
+        dlg = ParkingLotDialog(self)
+        if dlg.exec() == QDialog.Accepted and dlg.get_text():
+            if append_parking_lot_item(self.tracker.root_folder, dlg.get_text()):
+                if self.tracker.sprint_active or self._sprint_pending_finish or self._sprint_banner_active:
+                    self._sprint_parked_count += 1
+                    if self._sprint_banner_active:
+                        self._update_sprint_banner_text()
+                self.show_toast("Parked for later")
+        self.editor.setFocus()
+
+    def open_parking_lot_triage(self):
+        if not self.tracker:
+            QMessageBox.information(self, "Parking Lot", "Open a project folder first.")
+            return
+        ParkingLotTriageDialog(self.tracker.root_folder, self).exec()
+
+    def insert_lookup_marker(self):
+        if not self.tracker or not self.current_rel_path:
+            return
+        cur = self.editor.textCursor()
+        sel = cur.selectedText()
+        if sel:
+            cur.insertText(f"[[LOOKUP: {sel}]]")
+        else:
+            pos = cur.position()
+            cur.insertText("[[LOOKUP: ]]")
+            cur.setPosition(pos + len("[[LOOKUP: "))
+            self.editor.setTextCursor(cur)
+        self.editor.setFocus()
+
+    def open_resolve_lookups_dialog(self):
+        if not self.tracker:
+            QMessageBox.information(self, "Resolve Lookups", "Open a project folder first.")
+            return
+        overrides = {}
+        if self.current_rel_path:
+            overrides[self.current_rel_path.replace("\\", "/")] = self.editor.toPlainText()
+        entries = scan_lookup_markers(self.tracker.root_folder, override_texts=overrides)
+        dlg = ResolveLookupsDialog(entries, self)
+        dlg.jump_requested.connect(lambda rel, ln: self._open_chapter_rel(rel, restore_line=ln))
+        dlg.resolve_requested.connect(self._remove_lookup_marker)
+        dlg.exec()
+
+    def _remove_lookup_marker(self, rel, line_num, raw_marker):
+        if not self.tracker:
+            return
+        norm_cur = (self.current_rel_path or "").replace("\\", "/")
+        if rel == norm_cur:
+            doc = self.editor.document()
+            blk = doc.findBlockByNumber(max(0, line_num - 1))
+            if blk.isValid() and raw_marker in blk.text():
+                new_txt = blk.text().replace(raw_marker, "", 1).replace("  ", " ")
+                cur = QTextCursor(blk)
+                cur.movePosition(QTextCursor.EndOfBlock, QTextCursor.KeepAnchor)
+                cur.insertText(new_txt)
+                self.save_current_chapter()
+            return
+        fp = os.path.join(self.tracker.root_folder, rel)
+        if not os.path.isfile(fp):
+            return
+        with open(fp, "r", encoding="utf-8", errors="replace") as f:
+            lines = f.read().splitlines(keepends=True)
+        idx = line_num - 1
+        if 0 <= idx < len(lines) and raw_marker in lines[idx]:
+            lines[idx] = lines[idx].replace(raw_marker, "", 1).replace("  ", " ")
+            atomic_write_text(fp, "".join(lines))
+
+    def generate_uni_essay_chunks(self):
+        if not self.tracker or not self.current_rel_path:
+            QMessageBox.information(self, "Essay Micro-Chunks", "Select an essay or section first.")
+            return
+        cap = self.tracker.get_word_cap(self.current_rel_path) or 1500
+        block = generate_essay_chunks(cap)
+        if self.app_mode == "uni" and "general" in self.note_editors:
+            te = self.note_editors["general"]
+            cur_txt = te.toPlainText().rstrip()
+            te.setPlainText((cur_txt + "\n\n" + block) if cur_txt else block)
+            self.save_notes()
+        else:
+            te = self.chapter_note_editor
+            cur_txt = te.toPlainText().rstrip()
+            te.setPlainText((cur_txt + "\n\n" + block) if cur_txt else block)
+            self.save_chapter_note()
+        self._refresh_reentry_banner(self.current_rel_path, self.editor.toPlainText(), self.editor.textCursor().blockNumber() + 1)
+        self.refresh_bottom_bar()
+        self.show_toast("Essay micro-chunks added to notes")
+
+    def handle_ipc_open_request(self, payload):
+        if not isinstance(payload, dict):
+            return
+        folder = str(payload.get("folder", "") or "")
+        open_p = str(payload.get("open", "") or "")
+        line_n = int(payload.get("line", 0) or 0)
+        if folder and os.path.isdir(folder):
+            if not self.tracker or os.path.realpath(self.tracker.root_folder) != os.path.realpath(folder):
+                self.open_project(folder)
+        if open_p:
+            if os.path.isabs(open_p) and self.tracker:
+                try:
+                    rel = os.path.relpath(open_p, self.tracker.root_folder)
+                except ValueError:
+                    rel = open_p
+            else:
+                rel = open_p
+            self._open_chapter_rel(rel, restore_line=max(0, line_n))
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
 if __name__ == "__main__":
     if "--smoke-test" in sys.argv[1:]:
         import checker as _checker
@@ -6121,6 +6897,7 @@ if __name__ == "__main__":
         import exporter as _exporter
         import feature_pack as _feature_pack
         import flowchart_svg as _flowchart_svg
+        import focus_tools as _focus_tools
         import help_guide as _help_guide
         import inline_images as _inline_images
         import panel_layout as _panel_layout
@@ -6133,13 +6910,43 @@ if __name__ == "__main__":
         _app = QApplication(sys.argv[:1])
         print("Quire smoke test OK")
         sys.exit(0)
+    # Parse optional `--open <path> --line <N>` and initial folder
+    cli_folder = None
+    cli_open = ""
+    cli_line = 0
+    _args = sys.argv[1:]
+    _i = 0
+    while _i < len(_args):
+        _a = _args[_i]
+        if _a == "--open" and _i + 1 < len(_args):
+            cli_open = _args[_i + 1]
+            _i += 2
+            continue
+        if _a == "--line" and _i + 1 < len(_args):
+            try:
+                cli_line = max(0, int(_args[_i + 1]))
+            except ValueError:
+                cli_line = 0
+            _i += 2
+            continue
+        if not _a.startswith("-") and cli_folder is None:
+            cli_folder = _a
+        _i += 1
     install_crash_logger()
     app = QApplication(sys.argv)
     app.setDesktopFileName(PROFILE["desktop_id"])
+    # Single-instance guard: forward deep-links to an already-running window
+    if send_to_running_instance({"folder": cli_folder or "", "open": cli_open, "line": cli_line}):
+        sys.exit(0)
     icon = _load_app_icon()
     if not icon.isNull():
         app.setWindowIcon(icon)
-    win = QuireWindow(sys.argv[1] if len(sys.argv) > 1 else None)
+    win = QuireWindow(cli_folder)
+    win._ipc_server = SingleInstanceServer(parent=win)
+    win._ipc_server.open_requested.connect(win.handle_ipc_open_request)
+    win._ipc_server.start()
+    if cli_open:
+        win.handle_ipc_open_request({"folder": cli_folder or "", "open": cli_open, "line": cli_line})
     if not icon.isNull():
         win.setWindowIcon(icon)
     win.show_with_saved_state()

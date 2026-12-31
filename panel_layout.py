@@ -195,24 +195,32 @@ class PanelLayoutMixin:
         if ch_pos == "companion":
             self.left_box.setVisible(True)
         else:
-            self.left_box.setVisible(False if self.focus_mode else self._show_left_pane)
+            fp = self._get_active_focus_preset() if self.focus_mode else None
+            show_left = bool(fp.get("show_left_pane", False)) if fp is not None else self._show_left_pane
+            self.left_box.setVisible(show_left)
 
         if nt_pos == "companion":
             self.notes_box.setVisible(True)
         elif nt_pos == "bottom":
-            if self._show_notes_pane and not self.focus_mode:
+            fp = self._get_active_focus_preset() if self.focus_mode else None
+            show_notes_bot = bool(fp.get("show_notes_pane", False)) if fp is not None else self._show_notes_pane
+            if show_notes_bot:
                 self.bottom_tabs.addTab(self.notes_box, "Notes && Worldbuilding")
                 self.notes_box.setVisible(True)
             else:
                 self.notes_box.setVisible(False)
         else:
-            self.notes_box.setVisible(False if self.focus_mode else self._show_notes_pane)
+            fp = self._get_active_focus_preset() if self.focus_mode else None
+            show_notes = bool(fp.get("show_notes_pane", False)) if fp is not None else self._show_notes_pane
+            self.notes_box.setVisible(show_notes)
 
         if self.app_mode in TIMELINE_MODES:
-            if tl_pos == "bottom" and self._show_timeline_dock and not self.focus_mode:
+            fp = self._get_active_focus_preset() if self.focus_mode else None
+            show_tl = bool(fp.get("show_timeline_dock", False)) if fp is not None else self._show_timeline_dock
+            if tl_pos == "bottom" and show_tl:
                 if self.tracker is not None:
                     self._mount_bottom_timeline(select_tab=False)
-            elif tl_pos == "companion" and self._show_timeline_dock and self.tracker is not None:
+            elif tl_pos == "companion" and show_tl and self.tracker is not None:
                 self._ensure_timeline_widget()
                 if self._timeline_widget is not None:
                     self._timeline_widget.setVisible(True)
@@ -246,7 +254,10 @@ class PanelLayoutMixin:
         elif self._companion_win is not None:
             self._companion_win.hide()
 
-        show_bottom = self.bottom_tabs.count() > 0 and not self.focus_mode
+        show_bottom = self.bottom_tabs.count() > 0
+        if self.focus_mode:
+            fp = self._get_active_focus_preset()
+            show_bottom = self.bottom_tabs.count() > 0 and bool(fp.get("show_notes_pane", False) or fp.get("show_timeline_dock", False))
         self.bottom_dock.setVisible(show_bottom)
         if show_bottom:
             sizes = self.v_splitter.sizes()
@@ -564,16 +575,187 @@ class PanelLayoutMixin:
         if select_tab:
             self.bottom_tabs.setCurrentWidget(tw)
 
-    def toggle_focus_mode(self, checked):
-        self.focus_mode = checked
+    def _get_active_focus_preset(self):
+        presets = getattr(self, "focus_presets", None) or []
+        active = getattr(self, "active_focus_preset", "")
+        for p in presets:
+            if p.get("name") == active:
+                return p
+        return presets[0] if presets else {
+            "name": "Classic Focus",
+            "theme": "",
+            "show_left_pane": False,
+            "show_notes_pane": False,
+            "show_timeline_dock": False,
+            "show_workspace_bar": False,
+            "minimize_format_bar": False,
+            "typewriter_mode": False,
+            "dim_paragraphs": False,
+            "calm_focus_bar": False,
+            "delayed_spellcheck": False,
+            "reading_width": 0,
+            "fullscreen": False,
+        }
+
+    def _capture_pre_focus_state(self):
+        return {
+            "theme": self.current_theme,
+            "typewriter_mode": bool(getattr(self, "typewriter_mode", False)),
+            "dim_paragraphs": bool(getattr(self, "dim_paragraphs", False)),
+            "calm_focus_bar": bool(getattr(self, "calm_focus_bar", False)),
+            "delayed_spellcheck": bool(getattr(self, "delayed_spellcheck", False)),
+            "format_bar_minimized": bool(getattr(self, "format_bar_minimized", False)),
+            "editor_max_width": int(getattr(self, "editor_max_width", 760)),
+            "was_fullscreen": bool(self.isFullScreen()),
+        }
+
+    def _apply_display_state_live(self, state):
+        # Theme (never persist during Focus Mode)
+        target_theme = state.get("theme", "")
+        if target_theme and target_theme in THEMES and target_theme != self.current_theme:
+            self.apply_theme(target_theme, save_pref=False)
+
+        # Reading width (never persist during Focus Mode)
+        rw = int(state.get("editor_max_width", 0) or 0)
+        if rw > 0:
+            w = max(520, min(1400, rw))
+            self.editor_max_width = w
+            if hasattr(self, "editor"):
+                self.editor.setMaximumWidth(w)
+                self.editor.setMinimumWidth(min(220, w))
+            if hasattr(self, "preview_browser"):
+                eff_w = max(w, 960) if (getattr(self, "_read_mode", False) and self.app_mode == "wiki") else w
+                self.preview_browser.setMaximumWidth(eff_w)
+                self.preview_browser.setMinimumWidth(min(220, eff_w))
+            if hasattr(self, "editor_stack"):
+                eff_w = max(w, 960) if (getattr(self, "_read_mode", False) and self.app_mode == "wiki") else w
+                self.editor_stack.setMaximumWidth(eff_w)
+                self.editor_stack.setMinimumWidth(min(220, eff_w))
+
+        # Format bar minimized (save=False)
+        if hasattr(self, "set_format_bar_minimized"):
+            self.set_format_bar_minimized(bool(state.get("format_bar_minimized", False)), save=False)
+
+        # Typewriter scrolling (live, no save_cfg)
+        self.typewriter_mode = bool(state.get("typewriter_mode", False))
+        if hasattr(self, "typewriter_act"):
+            self.typewriter_act.blockSignals(True)
+            self.typewriter_act.setChecked(self.typewriter_mode)
+            self.typewriter_act.blockSignals(False)
+        if hasattr(self, "_update_typewriter_margins"):
+            self._update_typewriter_margins()
+        if self.typewriter_mode and hasattr(self, "_apply_typewriter_scroll"):
+            self._apply_typewriter_scroll()
+
+        # Dim paragraphs (live, no save_cfg)
+        self.dim_paragraphs = bool(state.get("dim_paragraphs", False))
+        if hasattr(self, "dim_para_act"):
+            self.dim_para_act.blockSignals(True)
+            self.dim_para_act.setChecked(self.dim_paragraphs)
+            self.dim_para_act.blockSignals(False)
+        if hasattr(self, "_apply_paragraph_dimming"):
+            self._apply_paragraph_dimming()
+
+        # Calm focus bar (live, no save_cfg)
+        self.calm_focus_bar = bool(state.get("calm_focus_bar", False))
+        if hasattr(self, "calm_focus_bar_act"):
+            self.calm_focus_bar_act.blockSignals(True)
+            self.calm_focus_bar_act.setChecked(self.calm_focus_bar)
+            self.calm_focus_bar_act.blockSignals(False)
+
+        # Delayed spellcheck (live, no save_cfg)
+        self.delayed_spellcheck = bool(state.get("delayed_spellcheck", False))
+        if hasattr(self, "delayed_spell_act"):
+            self.delayed_spell_act.blockSignals(True)
+            self.delayed_spell_act.setChecked(self.delayed_spellcheck)
+            self.delayed_spell_act.blockSignals(False)
+        if hasattr(self, "highlighter"):
+            self.highlighter.delayed_mode = self.delayed_spellcheck
+            self.highlighter.active_block_num = (
+                self.editor.textCursor().blockNumber() if self.delayed_spellcheck else -1
+            )
+            if hasattr(self, "editor"):
+                prev_loading = self._loading
+                self._loading = True
+                try:
+                    self.highlighter.rehighlightBlock(self.editor.textCursor().block())
+                finally:
+                    self._loading = prev_loading
+
+        # Fullscreen toggle
+        want_fs = bool(state.get("fullscreen", state.get("was_fullscreen", False)))
+        if hasattr(self, "fullscreen_act"):
+            self.fullscreen_act.blockSignals(True)
+            self.fullscreen_act.setChecked(want_fs)
+            self.fullscreen_act.blockSignals(False)
+        if want_fs and not self.isFullScreen():
+            self.showFullScreen()
+        elif not want_fs and self.isFullScreen():
+            self.showNormal()
+
+    def _apply_focus_preset_live(self, preset):
+        base = self._pre_focus_state or self._capture_pre_focus_state()
+        eff = {
+            "theme": preset.get("theme") or base["theme"],
+            "editor_max_width": int(preset.get("reading_width", 0) or 0) or base["editor_max_width"],
+            "format_bar_minimized": bool(preset.get("minimize_format_bar", False)),
+            "typewriter_mode": bool(preset.get("typewriter_mode", False)),
+            "dim_paragraphs": bool(preset.get("dim_paragraphs", False)),
+            "calm_focus_bar": bool(preset.get("calm_focus_bar", False)),
+            "delayed_spellcheck": bool(preset.get("delayed_spellcheck", False)),
+            "fullscreen": bool(preset.get("fullscreen", False)) or base["was_fullscreen"],
+        }
+        self._apply_display_state_live(eff)
         if hasattr(self, "workspace_bar"):
-            self.workspace_bar.setVisible(not self.focus_mode)
+            self.workspace_bar.setVisible(bool(preset.get("show_workspace_bar", False)))
         self._apply_panel_layout(save=False)
+
+    def select_focus_preset(self, name, apply_if_active=True):
+        if not any(p.get("name") == name for p in getattr(self, "focus_presets", [])):
+            return
+        self.active_focus_preset = name
+        self._save_cfg({"active_focus_preset": name})
+        if hasattr(self, "_rebuild_focus_presets_menu"):
+            self._rebuild_focus_presets_menu()
+        if apply_if_active and self.focus_mode:
+            if self._pre_focus_state is None:
+                self._pre_focus_state = self._capture_pre_focus_state()
+            self._apply_focus_preset_live(self._get_active_focus_preset())
+            if getattr(self, "spotify_bar", None) is not None:
+                self.spotify_bar.set_compact_mode(True)
+            if hasattr(self, "refresh_bottom_bar"):
+                self.refresh_bottom_bar()
+            self._sync_pane_expand_bars()
+        if hasattr(self, "show_toast"):
+            self.show_toast(f"Focus preset: {name}")
+
+    def toggle_focus_mode(self, checked):
+        self.focus_mode = bool(checked)
+        if hasattr(self, "focus_act"):
+            self.focus_act.blockSignals(True)
+            self.focus_act.setChecked(self.focus_mode)
+            self.focus_act.blockSignals(False)
+        if self.focus_mode:
+            if self._pre_focus_state is None:
+                self._pre_focus_state = self._capture_pre_focus_state()
+            self._apply_focus_preset_live(self._get_active_focus_preset())
+        else:
+            if self._pre_focus_state is not None:
+                prev = self._pre_focus_state
+                self._pre_focus_state = None
+                self._apply_display_state_live(prev)
+            if hasattr(self, "workspace_bar"):
+                self.workspace_bar.setVisible(True)
+            self._apply_panel_layout(save=False)
         self.left_pane_btn.blockSignals(True)
         self.left_pane_btn.setChecked(not self.left_box.isHidden())
         self.left_pane_btn.blockSignals(False)
         self.notes_pane_btn.blockSignals(True)
         self.notes_pane_btn.setChecked(not self.notes_box.isHidden())
         self.notes_pane_btn.blockSignals(False)
+        if getattr(self, "spotify_bar", None) is not None:
+            self.spotify_bar.set_compact_mode(bool(self.focus_mode))
+        if hasattr(self, "refresh_bottom_bar"):
+            self.refresh_bottom_bar()
         self._sync_pane_expand_bars()
 

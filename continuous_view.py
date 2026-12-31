@@ -263,8 +263,8 @@ class _SectionBlock(QFrame):
             )
         wc = count_words(
             text,
-            exclude_references=(self._app_mode == "uni"),
-            exclude_cover=(self._app_mode == "uni"),
+            exclude_references=(self._app_mode in ("uni", "research")),
+            exclude_cover=(self._app_mode in ("uni", "research")),
         )
         self.wc_lbl.setText(f"{wc:,} w")
         self._update_stage_badge()
@@ -367,8 +367,8 @@ class _SectionBlock(QFrame):
             self._sync_inline_margins()
         wc = count_words(
             txt,
-            exclude_references=(self._app_mode == "uni"),
-            exclude_cover=(self._app_mode == "uni"),
+            exclude_references=(self._app_mode in ("uni", "research")),
+            exclude_cover=(self._app_mode in ("uni", "research")),
         )
         self.wc_lbl.setText(f"{wc:,} w")
         self._save_timer.start()
@@ -383,8 +383,8 @@ class _SectionBlock(QFrame):
             return 0
         return count_words(
             self.editor.toPlainText(),
-            exclude_references=(self._app_mode == "uni"),
-            exclude_cover=(self._app_mode == "uni"),
+            exclude_references=(self._app_mode in ("uni", "research")),
+            exclude_cover=(self._app_mode in ("uni", "research")),
         )
 
     def save_if_dirty(self):
@@ -399,8 +399,8 @@ class _SectionBlock(QFrame):
         atomic_write_text(self.full_path, out_text)
         wc = count_words(
             text,
-            exclude_references=(self._app_mode == "uni"),
-            exclude_cover=(self._app_mode == "uni"),
+            exclude_references=(self._app_mode in ("uni", "research")),
+            exclude_cover=(self._app_mode in ("uni", "research")),
         )
         self._dirty = False
         self.dirty_lbl.setVisible(False)
@@ -762,13 +762,24 @@ class ContinuousViewWidget(QWidget):
             return True
         return False
 
-    def scroll_to_rel(self, rel_p):
+    def scroll_to_rel(self, rel_p, line=0, col=0):
         norm = (rel_p or "").replace("\\", "/")
         blk = self._blocks_by_rel.get(norm)
         if blk is None:
             return False
         self.scroll.ensureWidgetVisible(blk, 0, 40)
         if blk.editor is not None:
+            if line and int(line) > 0:
+                doc = blk.editor.document()
+                b_idx = max(0, min(max(0, doc.blockCount() - 1), int(line) - 1))
+                t_blk = doc.findBlockByNumber(b_idx)
+                if t_blk.isValid():
+                    cur = QTextCursor(t_blk)
+                    c_off = max(0, min(len(t_blk.text()), int(col or 0)))
+                    if c_off > 0:
+                        cur.movePosition(QTextCursor.Right, QTextCursor.MoveAnchor, c_off)
+                    blk.editor.setTextCursor(cur)
+                    blk.editor.ensureCursorVisible()
             blk.editor.setFocus()
         if self._on_section_focused is not None:
             self._on_section_focused(norm)

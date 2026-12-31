@@ -184,13 +184,13 @@ class ProjectTreeMixin:
                 full_p = os.path.join(root, rel_p)
                 fn = os.path.basename(full_p)
                 with open(full_p, "r", encoding="utf-8", errors="replace") as f:
-                    wc = count_words(f.read(), exclude_references=(self.app_mode == "uni"), exclude_cover=(self.app_mode == "uni"))
+                    wc = count_words(f.read(), exclude_references=(self.app_mode in ("uni", "research")), exclude_cover=(self.app_mode in ("uni", "research")))
                 seen_md.add(rel_p)
                 self.tracker.data["file_totals"][rel_p] = wc
                 ignored = self.tracker.is_ignored(rel_p)
                 is_lec = (self.app_mode == "uni") and self.tracker.is_lecture_note(rel_p)
                 due_days = None
-                if self.app_mode == "uni":
+                if self.app_mode in ("uni", "research"):
                     if is_lec:
                         stage = "Lecture Note"
                         wc_col = f"{wc:,}"
@@ -210,7 +210,7 @@ class ProjectTreeMixin:
                     stage = "Ignored (excluded)" if ignored else self.tracker.get_status(rel_p)
                     wc_col = f"{wc:,}"
                 disp_title = os.path.splitext(fn)[0]
-                if self.app_mode == "uni" and not is_lec and not ignored and due_days is not None:
+                if self.app_mode in ("uni", "research") and not is_lec and not ignored and due_days is not None:
                     pill = "[OVERDUE]" if due_days < 0 else ("[DUE]" if due_days == 0 else f"[{due_days}d]")
                     disp_title = f"{disp_title}  {pill}"
                 item = QTreeWidgetItem([disp_title, wc_col, stage])
@@ -302,8 +302,8 @@ class ProjectTreeMixin:
         if found is None:
             self.reload_tree()
             return
-        if self.app_mode == "uni":
-            if self.tracker.is_lecture_note(rel_p):
+        if self.app_mode in ("uni", "research"):
+            if self.app_mode == "uni" and self.tracker.is_lecture_note(rel_p):
                 found.setText(1, f"{wc:,}")
             else:
                 cap = self.tracker.get_word_cap(rel_p)
