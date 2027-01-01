@@ -4,7 +4,7 @@ import math
 import os
 import time
 
-from edition import atomic_write_json
+from edition import atomic_write_json, load_json_file
 from formatting import strip_alignment_tags, strip_inline_markers, strip_non_assessable_sections
 
 DEFAULT_IDLE_SECONDS = 15.0
@@ -209,14 +209,12 @@ class ProjectTracker:
         self.mode = mode
 
     def _load(self):
-        if os.path.exists(self.log_path):
-            try:
-                with open(self.log_path, "r", encoding="utf-8") as f:
-                    d = json.load(f)
-            except Exception:
-                d = {}
-        else:
-            d = {}
+        self.recovered_log_copy = ""
+
+        def _kept(copy_path):
+            self.recovered_log_copy = copy_path
+
+        d = load_json_file(self.log_path, on_corrupt=_kept) or {}
         d.setdefault("daily_goal", 500)
         d.setdefault("weekly_goal", 2500)
         d.setdefault("book_goal", 100000)
@@ -775,7 +773,7 @@ if __name__ == "__main__":
     s["current_streak"] = st.get("current_streak", 0)
     if not IS_PUBLIC:
         try:
-            from focus_tools import get_active_project_breadcrumb
+            from focus_state import get_active_project_breadcrumb
             bc = get_active_project_breadcrumb(folder)
             if bc:
                 s["breadcrumb_next"] = bc.get("next_step", "")

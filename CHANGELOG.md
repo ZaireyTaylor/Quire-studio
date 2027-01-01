@@ -5,8 +5,22 @@
 ## [Unreleased]
 
 ### Major Changes
+- **Locked files stay locked (`main.py`, `project_tree.py`, `studio_tools.py`, `continuous_view.py`):** Closing the app, renaming or moving an unlocked file, and restoring a snapshot could all write a locked file back to disk as plain text. Cancelling the passphrase prompt could overwrite a locked file with the previous chapter, project-wide Find & Replace could damage one beyond unlocking, and a passphrase could carry over to a file with the same path in another project. All of these are fixed, and snapshots of locked files are now encrypted too. If you locked files in an earlier version, open the folder in another text editor and check that they are still encrypted. Snapshots made earlier may also be plain text.
+- **Unsaved writing is no longer dropped (`main.py`, `project_tree.py`, `continuous_view.py`):** If a chapter also changed outside Quire, leaving it used to discard your edits. They are now saved beside it in an "(unsaved edits ...)" copy, and Continuous View keeps the outside version as a snapshot. Edits made after clicking between chapters, running Find & Replace, restoring a snapshot, or switching projects in Continuous View now save correctly. If the final save fails, the window stays open and tells you why.
+- **Safer cloud backup (`backup.py`, `main.py`, `checker.py`):** Words counted while a backup runs are kept, and files you un-ignored or caps and due dates you cleared no longer come back. Closing during a backup no longer crashes the app. Backups now include images, and the backup on exit merges the word log and dictionary like a normal one.
+- **Images and page breaks in exports (`exporter.py`):** Word, ODT and EPUB exports now include your images, and page breaks are real page breaks instead of horizontal lines. This also fixes the cover page and References page in academic exports.
 
 ### Minor Changes
+- **Damaged settings and word logs are kept (`edition.py`, `tracker.py`, `main.py`, `studio_tools.py`, `timeline_view.py`, `ttrpg_tools.py`, `checker.py`, `widget.py`):** An unreadable settings file, word log, timeline, campaign file or dictionary is copied to a `.corrupt-` file before Quire starts a new one.
+- **Older text files keep their accents (`edition.py`, `main.py`, `exporter.py`):** Opening a file that isn't UTF-8 no longer replaces accented letters, and viewing a chapter no longer rewrites it.
+- **Linked and missing files (`edition.py`, `project_tree.py`):** Saving a symlinked chapter updates the original file and keeps its permissions, and one broken link no longer stops a project from opening.
+- **Accurate counts for locked files (`project_tree.py`, `main.py`):** Unlocking a file no longer credits its whole word count to today.
+- **Project tree and trash fixes (`project_tree.py`, `feature_pack.py`):** Drag reordering and **Open in Split Reference** work again. Restoring from Trash brings back synopses, and notes for files whose names start with an underscore. A folder is left in place if the system Trash isn't available, instead of being deleted permanently.
+- **Next-step prompt on close (`main.py`):** The optional "Next I will..." prompt now appears when you close the app.
+- **Updater checksum (`updater.py`):** In-app updates are checked against the SHA-256 checksum GitHub publishes, and a mismatch is not installed.
+- **Packaging and tests (`build_release.sh`, `scripts/`, `.github/workflows/`, `tests/`):** Added AppImage icon and AppStream metadata, moved GitHub Actions to Node 24 versions, added 25 data-safety tests, and stopped tests from touching your real settings. The suite now passes for both editions.
+- **Plasma widget in bundled installs (`QuirePersonal`, `plasmoid_build/`, `focus_state.py`, `build_release.sh`):** The widget's stats now load from a bundled install, and its **Next** button works with spaces and apostrophes in folder names and from a source checkout.
+- **Separate public executable (`QuirePersonal`, `build_release.sh`, `scripts/release_check.py`):** Local builds now compile the public edition on its own, so personal-only modules can't end up inside it. The release check opens the finished bundle and fails if it finds any.
 
 ## [2.4.0] — 2027-01-01
 

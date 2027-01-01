@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import platform
@@ -104,10 +105,12 @@ def fetch_latest_release(repo_url, asset_name=None, timeout=6.0):
     target_asset = asset_name or expected_asset_name()
     download_url = ""
     asset_size = 0
+    asset_digest = ""
     for asset in data.get("assets") or []:
         if str(asset.get("name") or "") == target_asset:
             download_url = str(asset.get("browser_download_url") or "")
             asset_size = int(asset.get("size") or 0)
+            asset_digest = str(asset.get("digest") or "").strip().lower()
             break
     return {
         "tag_name": tag,
@@ -118,6 +121,7 @@ def fetch_latest_release(repo_url, asset_name=None, timeout=6.0):
         "asset_name": target_asset,
         "download_url": download_url,
         "asset_size": asset_size,
+        "asset_digest": asset_digest,
     }
 
 
@@ -262,13 +266,28 @@ class UpdateCheckWorker(QThread):
             self.check_failed.emit(str(exc))
 
 
+def verify_sha256(path, expected_digest):
+    """Check a download against GitHub's "sha256:..." digest. Return False if there is none to check."""
+    algo, _, want = (expected_digest or "").strip().lower().partition(":")
+    if algo != "sha256" or not want:
+        return False
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    if h.hexdigest() != want:
+        raise ValueError("The downloaded file doesn't match the checksum published on GitHub. Nothing was installed.")
+    return True
+
+
 class UpdateDownloadWorker(QThread):
     progress = Signal(int)
     downloaded = Signal(str)
     failed = Signal(str)
 
-    def __init__(self, download_url, expected_binary=None, parent=None):
+    def __init__(self, download_url, expected_binary=None, parent=None, expected_digest=""):
         super().__init__(parent)
+        self.expected_digest = expected_digest
         self.download_url = download_url
         self.expected_binary = expected_binary
 
@@ -294,6 +313,7 @@ class UpdateDownloadWorker(QThread):
                         if total > 0:
                             self.progress.emit(min(99, int((read_bytes / total) * 100)))
             self.progress.emit(99)
+            verify_sha256(archive_path, self.expected_digest)
             app_dir = safe_extract_tar_gz(archive_path, extract_dir, expected_binary=self.expected_binary)
             try:
                 os.remove(archive_path)
@@ -538,7 +558,10 @@ class UpdateDialog(QDialog):
         self.progress_bar.setValue(0)
         self.progress_bar.setVisible(True)
         self.status_lbl.setText("Downloading update archive...")
-        self._dl_worker = UpdateDownloadWorker(url, expected_binary=PROFILE["binary_name"], parent=self)
+        self._dl_worker = UpdateDownloadWorker(
+            url, expected_binary=PROFILE["binary_name"], parent=self,
+            expected_digest=self.release_info.get("asset_digest", ""),
+        )
         self._dl_worker.progress.connect(self.progress_bar.setValue)
         self._dl_worker.downloaded.connect(self._on_downloaded)
         self._dl_worker.failed.connect(self._on_failed)
@@ -546,7 +569,10 @@ class UpdateDialog(QDialog):
 
     def _on_downloaded(self, app_dir):
         self._extracted_dir = app_dir
-        self.status_lbl.setText("Update downloaded and verified. Restart to finish installing.")
+        if str(self.release_info.get("asset_digest", "")).startswith("sha256:"):
+            self.status_lbl.setText("Update downloaded and its checksum matches GitHub's. Restart to finish installing.")
+        else:
+            self.status_lbl.setText("Update downloaded. GitHub listed no checksum to check it against. Restart to finish installing.")
         self.btn_install.setText("Restart && Apply Update")
         self.btn_install.setEnabled(True)
 

@@ -4,7 +4,7 @@ import json
 import os
 import re
 from PySide6.QtGui import QColor, QFont, QSyntaxHighlighter, QTextCharFormat
-from edition import IS_PUBLIC, PROFILE, atomic_write_json, get_config_file_path, load_personal_overlay, migrate_legacy_config_file
+from edition import IS_PUBLIC, PROFILE, atomic_write_json, get_config_file_path, load_json_file, load_personal_overlay, migrate_legacy_config_file
 from formatting import DEFAULT_TEXT_STYLES, INLINE_MARKER_RE, parse_block
 
 _NZ_SUPPLEMENT = (
@@ -275,8 +275,7 @@ def load_custom_words():
     migrate_legacy_config_file(_CUSTOM_DICT_PATH, PROFILE["legacy_dict_filename"])
     if os.path.exists(_CUSTOM_DICT_PATH):
         try:
-            with open(_CUSTOM_DICT_PATH, "r", encoding="utf-8", errors="replace") as f:
-                raw = json.load(f)
+            raw = load_json_file(_CUSTOM_DICT_PATH, expect=(list, dict))
             raw_words = _extract_words(raw)
             words = [w.lower() for w in raw_words]
             for rw in raw_words:
@@ -301,11 +300,7 @@ def add_custom_word(word):
         return
     raw = []
     if os.path.exists(_CUSTOM_DICT_PATH):
-        try:
-            with open(_CUSTOM_DICT_PATH, "r", encoding="utf-8", errors="replace") as f:
-                raw = json.load(f)
-        except Exception:
-            raw = []
+        raw = load_json_file(_CUSTOM_DICT_PATH, expect=(list, dict)) or []
     by_low = {}
     for x in _extract_words(raw):
         by_low[x.lower()] = x
@@ -318,6 +313,23 @@ def add_custom_word(word):
     if _SPELL:
         _SPELL.word_frequency.load_words(_expand_custom_forms(w))
         _invalidate_suggestion_caches()
+
+def merge_custom_words(words):
+    """Add words from another computer's dictionary. Call on the GUI thread only."""
+    raw = []
+    if os.path.exists(_CUSTOM_DICT_PATH):
+        raw = load_json_file(_CUSTOM_DICT_PATH, expect=(list, dict)) or []
+    by_low = {x.lower(): x for x in _extract_words(raw)}
+    added = False
+    for w in words or []:
+        cur = by_low.get(w.lower())
+        if cur is None or (cur == cur.lower() and w != w.lower()):
+            by_low[w.lower()] = w
+            added = True
+    if added:
+        ordered = sorted(by_low.values(), key=str.lower)
+        atomic_write_json(_CUSTOM_DICT_PATH, {"words": ordered} if isinstance(raw, dict) else ordered, indent=2)
+    load_custom_words()
 
 load_custom_words()
 

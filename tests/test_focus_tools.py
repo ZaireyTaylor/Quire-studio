@@ -9,6 +9,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtWidgets import QApplication
 
+import tests._base  # noqa: F401  (redirects the config folder first)
 import checker
 import edition
 import focus_tools

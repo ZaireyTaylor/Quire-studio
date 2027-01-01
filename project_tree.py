@@ -9,10 +9,12 @@ from PySide6.QtWidgets import (
     QTreeWidget, QTreeWidgetItem,
 )
 
-from edition import atomic_write_text
+from edition import atomic_write_text, read_text_file
 from modes import get_mode_cfg
 from themes import THEMES
 from tracker import count_words
+
+ENCRYPTED_PREFIX = "QUIRE-ENC-V1:"
 
 FOLDER_ROLE = Qt.UserRole + 1
 
@@ -183,10 +185,17 @@ class ProjectTreeMixin:
             for rel_p in self.tracker.get_ordered_chapters(md_rels):
                 full_p = os.path.join(root, rel_p)
                 fn = os.path.basename(full_p)
-                with open(full_p, "r", encoding="utf-8", errors="replace") as f:
-                    wc = count_words(f.read(), exclude_references=(self.app_mode in ("uni", "research")), exclude_cover=(self.app_mode in ("uni", "research")))
+                try:
+                    raw = read_text_file(full_p)
+                except OSError:
+                    continue  # broken symlink or unreadable file
                 seen_md.add(rel_p)
-                self.tracker.data["file_totals"][rel_p] = wc
+                if raw.lstrip().startswith(ENCRYPTED_PREFIX):
+                    # Keep the count from when the file was last unlocked
+                    wc = int(self.tracker.data["file_totals"].get(rel_p, 0) or 0)
+                else:
+                    wc = count_words(raw, exclude_references=(self.app_mode in ("uni", "research")), exclude_cover=(self.app_mode in ("uni", "research")))
+                    self.tracker.data["file_totals"][rel_p] = wc
                 ignored = self.tracker.is_ignored(rel_p)
                 is_lec = (self.app_mode == "uni") and self.tracker.is_lecture_note(rel_p)
                 due_days = None
@@ -248,6 +257,8 @@ class ProjectTreeMixin:
         self.tracker.save()
         self._refresh_ref_combo(sorted(seen_md))
         self._sync_timeline_chapters()
+        if getattr(self, "_continuous_mode", False) and hasattr(self, "continuous_widget"):
+            self.continuous_widget.sync_files()
         if hasattr(self, "tree_filter_edit") and self.tree_filter_edit.text().strip():
             self._filter_tree(self.tree_filter_edit.text())
 
@@ -342,25 +353,10 @@ class ProjectTreeMixin:
             if len(self._wiki_nav_back) > 50:
                 self._wiki_nav_back = self._wiki_nav_back[-50:]
             self._wiki_nav_fwd.clear()
-        self.save_current_chapter()
-        self.save_chapter_note()
-        self.current_rel_path = rel_p
-        self.current_full_path = os.path.join(self.tracker.root_folder, rel_p)
-        self._loading = True
-        with open(self.current_full_path, "r", encoding="utf-8", errors="replace") as f:
-            self.editor.setPlainText(f.read())
-        self._loading = False
-        self.is_dirty = False
-        self._sync_all_block_alignments()
-        self._sync_format_bar()
-        self._refresh_doc_outline()
-        if self._read_mode:
-            self._refresh_read_preview()
-        self._load_chapter_note()
-        if self.app_mode == "uni":
-            self._load_uni_assignment_notes()
-        self.update_banner()
-        self.refresh_bottom_bar()
+        if rel_p == self.current_rel_path:
+            self.save_current_chapter()
+            return
+        self._open_chapter_rel(rel_p)
 
 
     def on_tree_context_menu(self, pos):
@@ -460,7 +456,7 @@ class ProjectTreeMixin:
             self.show_toast(f"Move skipped: '{fn}' already exists in {dest_dir}")
             self.reload_tree()
             return False
-        if self.current_rel_path == rel_p:
+        if self.current_rel_path == rel_p or getattr(self, "_continuous_mode", False):
             self.save_current_chapter()
             self.save_chapter_note()
         os.makedirs(os.path.dirname(dst_p), exist_ok=True)
@@ -595,7 +591,7 @@ class ProjectTreeMixin:
         new_order = self._collect_tree_chapter_order()
         if new_order:
             self.tracker.data["chapter_order"] = new_order
-            self.tracker._save()
+            self.tracker.save()
             self.show_toast("Reordered chapters")
         self.reload_tree()
         self.update_banner()
@@ -669,13 +665,20 @@ class ProjectTreeMixin:
         )
         if ans != QMessageBox.Yes:
             return
+        if getattr(self, "_continuous_mode", False):
+            self.save_current_chapter()
         norm_prefix = folder_rel.replace("\\", "/").rstrip("/") + "/"
         if self.current_rel_path and self.current_rel_path.replace("\\", "/").startswith(norm_prefix):
             self._clear_active_editor()
         moved = bool(QFile.moveToTrash(full_dir))
         if not moved and os.path.exists(full_dir):
-            shutil.rmtree(full_dir)
-        for dkey in ("file_totals", "file_statuses", "word_caps", "due_dates"):
+            QMessageBox.warning(
+                self, "Folder Not Deleted",
+                f"The system Trash isn't available here, so '{folder_rel}' was left in place.",
+            )
+            self.reload_tree()
+            return
+        for dkey in ("file_totals", "file_statuses", "word_caps", "due_dates", "synopses"):
             if isinstance(self.tracker.data.get(dkey), dict):
                 stale = [k for k in self.tracker.data[dkey] if k.replace("\\", "/").startswith(norm_prefix)]
                 for k in stale:
@@ -956,7 +959,7 @@ class ProjectTreeMixin:
             wv_root = self._world_vault_root()
             if wv_root and rel_f:
                 fp = os.path.join(wv_root, rel_f)
-                menu.addAction("Open in Split Reference", lambda checked=False, p=fp: self._open_abs_in_split_ref(p))
+                menu.addAction("Open in Split Reference", lambda checked=False, p=fp: self._open_abs_in_split_view(p))
                 menu.addSeparator()
             menu.addAction("Rename...", lambda checked=False, it=item: self._rename_world_vault_item(it))
             menu.addAction("Delete...", lambda checked=False, it=item: self._delete_world_vault_item(it))

@@ -1,3 +1,4 @@
+import atexit
 import datetime
 import os
 import shutil
@@ -9,6 +10,14 @@ import zipfile
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+# Every test run gets its own config folder, set before any Quire module reads it
+_TEST_CONFIG = tempfile.TemporaryDirectory(prefix="quire-test-config-")
+atexit.register(_TEST_CONFIG.cleanup)
+os.environ["XDG_CONFIG_HOME"] = _TEST_CONFIG.name
+os.environ["APPDATA"] = _TEST_CONFIG.name
+if sys.platform == "darwin":
+    os.environ["HOME"] = _TEST_CONFIG.name
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:

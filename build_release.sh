@@ -58,21 +58,26 @@ if [ -f "personal_overlay.json" ]; then
   EXTRA_OVERLAY=(--add-data "personal_overlay.json:.")
 fi
 
-"$DIR/.venv/bin/pyinstaller" --noconfirm --onedir --windowed \
-  --name QuirePersonal \
-  --add-data "dicts:dicts" \
-  --add-data "assets:assets" \
-  --add-data "build_info.json:." \
-  --add-data "edition_config.json:." \
-  --add-data "CHANGELOG.md:." \
-  "${EXTRA_OVERLAY[@]}" \
-  --add-data "$EN_GZ:spellchecker/resources" \
-  --exclude-module PySide6.QtQml \
-  --exclude-module PySide6.QtQuick \
-  --exclude-module PySide6.QtPdf \
-  --exclude-module PySide6.QtVirtualKeyboard \
-  --collect-all pypandoc \
-  main.py
+APP_ARGS=(
+  --noconfirm --onedir --windowed
+  --add-data "dicts:dicts"
+  --add-data "assets:assets"
+  --add-data "build_info.json:."
+  --add-data "edition_config.json:."
+  --add-data "CHANGELOG.md:."
+  --add-data "$EN_GZ:spellchecker/resources"
+  --exclude-module PySide6.QtQml
+  --exclude-module PySide6.QtQuick
+  --exclude-module PySide6.QtPdf
+  --exclude-module PySide6.QtVirtualKeyboard
+  --collect-all pypandoc
+)
+"$DIR/.venv/bin/pyinstaller" "${APP_ARGS[@]}" "${EXTRA_OVERLAY[@]}" --name QuirePersonal main.py
+
+# The public executable is built separately: modules are compiled into the executable
+# itself, so private ones can't be removed from a copy of the personal build.
+"$DIR/.venv/bin/pyinstaller" "${APP_ARGS[@]}" --exclude-module sardinia_map \
+  --distpath build/public_dist --name QuireStudio main.py
 
 "$DIR/.venv/bin/pyinstaller" --noconfirm --onedir --windowed \
   --name QuirePersonalWidget \
@@ -85,7 +90,9 @@ fi
 
 cp -r dist/QuirePersonalWidget/_internal/* dist/QuirePersonal/_internal/
 cp dist/QuirePersonalWidget/QuirePersonalWidget dist/QuirePersonal/
-cp tracker.py quire.plasmoid dist/QuirePersonal/
+# tracker.py runs under the system Python for the Plasma widget, so ship what it imports
+cp tracker.py edition.py formatting.py focus_state.py quire.plasmoid dist/QuirePersonal/
+cp dist/QuirePersonal/_internal/edition_config.json dist/QuirePersonal/
 rm -rf dist/QuirePersonalWidget
 
 # Zero-risk Qt pruning: remove unused QML/Quick/Pdf/VirtualKeyboard libs (keep QtNetwork for single-instance QLocalServer), unused plugins, and non-English translations
@@ -158,9 +165,10 @@ echo "Built $(du -h "QuirePersonal-Linux-${HOST_ARCH}.tar.gz" | cut -f1) -> $DIR
 # Build unpersonalized Quire Studio edition in parallel from the same bundle
 rm -rf dist/QuireStudio
 cp -a dist/QuirePersonal dist/QuireStudio
-rm -f dist/QuireStudio/quire.plasmoid dist/QuireStudio/_internal/personal_overlay.json dist/QuireStudio/_internal/sardinia_map*
+rm -f dist/QuireStudio/QuirePersonal dist/QuireStudio/quire.plasmoid dist/QuireStudio/_internal/personal_overlay.json dist/QuireStudio/_internal/sardinia_map*
 printf '{\n  "edition": "public"\n}\n' > dist/QuireStudio/_internal/edition_config.json
-mv dist/QuireStudio/QuirePersonal dist/QuireStudio/QuireStudio
+cp dist/QuireStudio/_internal/edition_config.json dist/QuireStudio/
+cp build/public_dist/QuireStudio/QuireStudio dist/QuireStudio/QuireStudio
 mv dist/QuireStudio/QuirePersonalWidget dist/QuireStudio/QuireStudioWidget
 
 cat << 'PUBMENU' > dist/QuireStudio/install_menu.sh
@@ -214,6 +222,8 @@ fi
 PUBMENU
 
 chmod +x dist/QuireStudio/install_menu.sh
+"$DIR/.venv/bin/python" -B scripts/release_check.py --bundle dist/QuireStudio
+QT_QPA_PLATFORM=offscreen ./dist/QuirePersonal/QuirePersonal --smoke-test
 QT_QPA_PLATFORM=offscreen ./dist/QuireStudio/QuireStudio --smoke-test
 tar -czf "QuireStudio-Linux-${HOST_ARCH}.tar.gz" -C dist QuireStudio
 echo "Built $(du -h "QuireStudio-Linux-${HOST_ARCH}.tar.gz" | cut -f1) -> $DIR/QuireStudio-Linux-${HOST_ARCH}.tar.gz"
@@ -238,6 +248,9 @@ APPRUN
   elif [ -f "$dist_dir/_internal/assets/quire.svg" ]; then
     cp "$dist_dir/_internal/assets/quire.svg" "$appdir/${icon_name}.svg"
   fi
+  # appimagetool wants a PNG .DirIcon and AppStream metadata named after the desktop file
+  QT_QPA_PLATFORM=offscreen "$DIR/.venv/bin/python" -B scripts/appimage_metadata.py \
+    "$appdir" "$bin_name" "$app_label" "$appdir/${icon_name}.svg"
   cat > "$appdir/${bin_name}.desktop" <<DESKTOP
 [Desktop Entry]
 Type=Application

@@ -5,8 +5,8 @@ import json
 import os
 import re
 import shutil
-import subprocess
 import sys
+import time
 from PySide6.QtCore import QEvent, QFile, QSize, QUrl, Qt, QTimer
 from PySide6.QtGui import QAction, QColor, QDesktopServices, QFont, QIcon, QKeySequence, QPainter, QPen, QPixmap, QShortcut, QTextBlockFormat, QTextCharFormat, QTextCursor, QTextDocument
 from PySide6.QtWidgets import (
@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (
     QMessageBox, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QSplitter, QStackedWidget, QTableWidget, QTableWidgetItem,
     QTabBar, QTabWidget, QTextBrowser, QTextEdit, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget
 )
-from edition import IS_PUBLIC, PROFILE, atomic_write_json, atomic_write_text, get_config_file_path, migrate_legacy_config_file, subprocess_kwargs
+from edition import IS_PUBLIC, PROFILE, atomic_write_json, atomic_write_text, get_config_file_path, load_json_file, migrate_legacy_config_file, read_text_file
 _HAS_SARDINIA_MAP = (not IS_PUBLIC) and (importlib.util.find_spec("sardinia_map") is not None)
 from tracker import (
     DEFAULT_STREAK_MIN_WORDS, ProjectTracker, count_words, format_duration,
@@ -33,10 +33,10 @@ from exporter import (
     preview_print, print_document, scan_and_import_folder, split_markdown_by_headings,
 )
 from backup import (
-    CloudBackupWorker, RCLONE_FILTER_ARGS, RcloneDryRunWorker, RcloneReconnectWorker,
+    CloudBackupWorker, RcloneDryRunWorker, RcloneReconnectWorker,
     extract_rclone_remote_name, is_rclone_auth_error, resolve_project_backup_target,
 )
-from checker import SpellHighlighter, add_custom_word, check_word_capitalization, get_minor_autocorrect, get_suggestions, is_unknown_word, load_custom_words, load_project_lore_words, select_word_span_at
+from checker import SpellHighlighter, add_custom_word, check_word_capitalization, get_minor_autocorrect, get_suggestions, is_unknown_word, load_custom_words, load_project_lore_words, merge_custom_words, select_word_span_at
 from formatting import DEFAULT_TEXT_STYLES, INLINE_MARKER_RE, STYLE_PRESETS, format_apa7_intext, format_apa7_reference, format_block, normalize_text_styles, parse_block, render_markdown_preview_html, strip_gm_blocks, strip_inline_markers
 from antigrav_bridge import AntigravityReviewDialog
 from bug_reporter import BugReportDialog, install_crash_logger
@@ -96,13 +96,7 @@ CFG_PATH = get_config_file_path(PROFILE["cfg_filename"])
 
 def load_cfg():
     migrate_legacy_config_file(CFG_PATH, PROFILE["legacy_cfg_filename"])
-    if os.path.exists(CFG_PATH):
-        try:
-            with open(CFG_PATH, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            pass
-    return {}
+    return load_json_file(CFG_PATH) or {}
 
 def save_cfg(updates):
     cfg = load_cfg()
@@ -345,11 +339,17 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
         self._switching_tab = False
         self._wiki_completer = WikiLinkCompleterPopup(self)
         self._tts = ReadAloudController()
+        # Passphrases are kept per project: the same relative path in two projects
+        # must never share one. _session_passphrases is the open project's dict.
+        self._passphrases_by_root = {}
         self._session_passphrases = {}
+        self._loaded_text = None
+        self._current_file_mtime = None
         self._toast_timer = QTimer(self)
         self._toast_timer.setSingleShot(True)
         self._toast_timer.timeout.connect(lambda: self.toast_lbl.setVisible(False) if hasattr(self, "toast_lbl") else None)
         self.backup_worker = None
+        self._closing = False
         self.note_editors = {}
         self._world_vault_rel_path = None
 
@@ -1270,6 +1270,7 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
             on_section_focused=self._on_continuous_section_focused,
             on_section_saved=self._on_continuous_section_saved,
             on_create_first=self.create_new_chapter,
+            on_external_conflict=self._on_continuous_external_conflict,
         )
         # Non-intrusive external file-change conflict banner
         self.ext_change_bar = QFrame()
@@ -2148,7 +2149,7 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
     def switch_mode(self, new_mode):
         if new_mode not in MODES:
             return
-        self.save_current_chapter()
+        self.save_current_chapter(leaving=True)
         self.save_notes()
         self.app_mode = new_mode
         for m_id, act in self.mode_actions.items():
@@ -2159,6 +2160,7 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
             self.open_project(target)
         else:
             cfg = get_mode_cfg(new_mode)
+            self._leave_project_views()
             self.tracker = None
             self.current_rel_path = None
             self.current_full_path = None
@@ -2200,9 +2202,26 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
         if folder:
             self.open_project(folder)
 
+    def _leave_project_views(self):
+        """Close Continuous View and Corkboard so they never show a previous project."""
+        if getattr(self, "_continuous_mode", False) and hasattr(self, "continuous_widget"):
+            self.continuous_widget.close_project()
+            self._continuous_mode = False
+            self._sync_continuous_checks(False)
+            self.center_stack.setCurrentWidget(self.editor_splitter)
+        if getattr(self, "_corkboard_mode", False):
+            self.toggle_corkboard_mode(False)
+        self._session_passphrases = {}
+        self._loaded_text = None
+        self._current_file_mtime = None
+        if hasattr(self, "ext_change_bar"):
+            self.ext_change_bar.setVisible(False)
+
     def open_project(self, folder):
-        self.save_current_chapter()
+        self.save_current_chapter(leaving=True)
         self.save_notes()
+        self._leave_project_views()
+        self._session_passphrases = self._passphrases_by_root.setdefault(os.path.realpath(folder), {})
         if self.tracker:
             self.tracker.flush_time()
         self.current_rel_path = None
@@ -2221,6 +2240,11 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
         self._rebuild_recent_projects_menu()
         self.tracker = ProjectTracker(folder, idle_timeout=self.idle_timeout_seconds, mode=self.app_mode)
         load_project_lore_words(folder)
+        if self.tracker.recovered_log_copy:
+            self.show_toast(
+                f"The word log was unreadable. A copy was kept as {os.path.basename(self.tracker.recovered_log_copy)}",
+                duration_ms=9000,
+            )
         self._apply_mode_labels()
         notes_dir = os.path.join(folder, ".notes")
         os.makedirs(notes_dir, exist_ok=True)
@@ -2663,6 +2687,8 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
     def _clear_active_editor(self):
         self.idle_save_timer.stop()
         self.is_dirty = False
+        self._loaded_text = None
+        self._current_file_mtime = None
         self._update_window_title()
         self.current_rel_path = None
         self.current_full_path = None
@@ -2686,6 +2712,9 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
         root = self.tracker.root_folder
         old_safe = old_rel.replace("/", "__").replace(chr(92), "__")
         new_safe = new_rel.replace("/", "__").replace(chr(92), "__")
+        # An unlocked file must stay locked on disk under its new name
+        if old_rel in self._session_passphrases:
+            self._session_passphrases[new_rel] = self._session_passphrases.pop(old_rel)
         # Chapter note
         old_cn = os.path.join(root, ".notes", "chapters", f"{old_safe}.md")
         new_cn = os.path.join(root, ".notes", "chapters", f"{new_safe}.md")
@@ -2729,7 +2758,7 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
         if os.path.exists(new_full):
             QMessageBox.warning(self, "Rename Failed", f"'{new_rel}' already exists.")
             return
-        if rel_p == self.current_rel_path:
+        if rel_p == self.current_rel_path or self._continuous_mode:
             self.save_current_chapter()
             self.save_chapter_note()
         os.rename(old_full, new_full)
@@ -3377,6 +3406,8 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
         )
         if ans != QMessageBox.Yes:
             return
+        if self._continuous_mode:
+            self.save_current_chapter()
         if rel_p == self.current_rel_path:
             self._clear_active_editor()
         full_p = os.path.join(self.tracker.root_folder, rel_p)
@@ -3544,7 +3575,35 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
                 self.editor.verticalScrollBar().value(),
             )
 
+    def _count_doc_words(self, text):
+        academic = self.app_mode in ("uni", "research")
+        return count_words(text, exclude_references=academic, exclude_cover=academic)
+
+    def _stamp_loaded(self, text):
+        """Remember what is on disk, so only real edits are ever written back."""
+        self._loaded_text = text
+        try:
+            self._current_file_mtime = os.stat(self.current_full_path).st_mtime_ns
+        except (OSError, TypeError):
+            self._current_file_mtime = None
+
+    def _read_current_from_disk(self):
+        """Return the open file's text from disk (unlocked if possible), or None."""
+        try:
+            raw = read_text_file(self.current_full_path)
+        except OSError:
+            return None
+        if not is_encrypted_text(raw):
+            return raw
+        try:
+            return decrypt_text(raw, self._session_passphrases.get(self.current_rel_path))
+        except ValueError:
+            return None
+
     def _check_external_file_change(self, before_save=False):
+        if getattr(self, "_continuous_mode", False) and hasattr(self, "continuous_widget"):
+            self.continuous_widget.refresh_external()
+            return False
         if not self.tracker or not self.current_full_path or not os.path.isfile(self.current_full_path):
             return False
         if self._current_file_mtime is None:
@@ -3554,6 +3613,9 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
         except OSError:
             return False
         if disk_mtime == self._current_file_mtime:
+            return False
+        if self._loaded_text is not None and self._read_current_from_disk() == self._loaded_text:
+            self._current_file_mtime = disk_mtime  # touched, but the text is the same
             return False
         if not self.is_dirty and not before_save:
             self._reload_external_file_change(silent=True)
@@ -3566,26 +3628,14 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
     def _reload_external_file_change(self, silent=False):
         if not self.tracker or not self.current_full_path or not os.path.isfile(self.current_full_path):
             return
-        with open(self.current_full_path, "r", encoding="utf-8", errors="replace") as f:
-            raw_content = f.read()
-        if is_encrypted_text(raw_content):
-            pw = self._session_passphrases.get(self.current_rel_path)
-            if not pw:
-                return
-            try:
-                content = decrypt_text(raw_content, pw)
-            except Exception:
-                return
-        else:
-            content = raw_content
+        content = self._read_current_from_disk()
+        if content is None:
+            return
         self._loading = True
         self.editor.setPlainText(content)
         self._loading = False
         self.is_dirty = False
-        try:
-            self._current_file_mtime = os.stat(self.current_full_path).st_mtime_ns
-        except OSError:
-            self._current_file_mtime = None
+        self._stamp_loaded(self.editor.toPlainText())
         if hasattr(self, "ext_change_bar"):
             self.ext_change_bar.setVisible(False)
         self._update_window_title()
@@ -3600,38 +3650,68 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
             self.ext_change_bar.setVisible(False)
         self.save_current_chapter(show_toast_msg=True, force=True)
 
-    def save_current_chapter(self, show_toast_msg=False, force=False):
+    def _keep_conflicting_edits(self, text):
+        """Save unsaved edits beside a file that also changed on disk."""
+        root = self.tracker.root_folder
+        stem, ext = os.path.splitext(self.current_rel_path)
+        stamp = datetime.datetime.now().strftime("%Y-%m-%d %H-%M-%S")
+        copy_rel = f"{stem} (unsaved edits {stamp}){ext}"
+        n = 2
+        while os.path.exists(os.path.join(root, copy_rel)):
+            copy_rel = f"{stem} (unsaved edits {stamp} {n}){ext}"
+            n += 1
+        pw = self._session_passphrases.get(self.current_rel_path)
+        atomic_write_text(os.path.join(root, copy_rel), encrypt_text(text, pw) if pw else text)
+        if pw:
+            self._session_passphrases[copy_rel] = pw
+        # Ignored, so the duplicate doesn't count towards totals or exports
+        if not self.tracker.is_ignored(copy_rel):
+            self.tracker.toggle_ignore(copy_rel)
+        self.show_toast(f"File changed on disk. Your edits were kept in {os.path.basename(copy_rel)}", duration_ms=9000)
+        return copy_rel
+
+    def save_current_chapter(self, show_toast_msg=False, force=False, leaving=False):
+        """Save the open chapter if its text changed. Return True when nothing is left unsaved.
+
+        If the file also changed on disk, the save waits for the user's choice. With
+        `leaving`, the editor is about to be replaced, so the edits go to a copy instead.
+        """
         if getattr(self, "_continuous_mode", False) and hasattr(self, "continuous_widget"):
             saved = self.continuous_widget.save_all()
             if show_toast_msg:
                 self.show_toast(f"Saved {len(saved)} section(s)" if saved else "All sections saved")
-            return
+            return True
         if not self.tracker or not self.current_full_path or not self.current_rel_path:
-            return
-        if not force and self._check_external_file_change(before_save=True):
-            return
+            return True
+        text = self.editor.toPlainText()
+        unchanged = not force and text == self._loaded_text
+        if not unchanged:
+            if not force and self._check_external_file_change(before_save=True):
+                if not leaving:
+                    return False
+                self._keep_conflicting_edits(text)
+            else:
+                pw = self._session_passphrases.get(self.current_rel_path)
+                atomic_write_text(self.current_full_path, encrypt_text(text, pw) if pw else text)
+                self._stamp_loaded(text)
         self.is_dirty = False
         self._update_window_title()
         self.idle_save_timer.stop()
-        text = self.editor.toPlainText()
-        out_text = text
-        pw = self._session_passphrases.get(self.current_rel_path)
-        if pw:
-            out_text = encrypt_text(text, pw)
-        atomic_write_text(self.current_full_path, out_text)
-        try:
-            self._current_file_mtime = os.stat(self.current_full_path).st_mtime_ns
-        except OSError:
-            self._current_file_mtime = None
-        if hasattr(self, "ext_change_bar"):
+        if leaving and unchanged:
+            return True
+        if unchanged:
+            self._check_external_file_change()
+            text = self.editor.toPlainText()
+        elif hasattr(self, "ext_change_bar"):
             self.ext_change_bar.setVisible(False)
-        wc = count_words(text, exclude_references=(self.app_mode in ("uni", "research")), exclude_cover=(self.app_mode in ("uni", "research")))
+        wc = self._count_doc_words(text)
         self.tracker.update_chapter_words(self.current_rel_path, wc)
         self.last_saved_str = datetime.datetime.now().strftime("%H:%M:%S")
         self._update_tree_row_words(self.current_rel_path, wc)
         self.refresh_bottom_bar()
         if show_toast_msg:
             self.show_toast(f"Saved {os.path.basename(self.current_rel_path)}")
+        return True
 
     def save_note_tab(self, key):
         if self._loading or not self.tracker or key not in self.note_editors:
@@ -3675,8 +3755,7 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
             return
         fp = self._chapter_note_path()
         if fp:
-            with open(fp, "w", encoding="utf-8") as f:
-                f.write(self.chapter_note_editor.toPlainText())
+            atomic_write_text(fp, self.chapter_note_editor.toPlainText())
 
 
     def save_notes(self):
@@ -4423,8 +4502,47 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
             self.backup_on_exit = (ans == QMessageBox.Yes)
             save_cfg({"backup_remote": self.backup_remote, "backup_on_exit": self.backup_on_exit})
 
+    def _apply_backup_results(self, worker):
+        """Merge what a backup found in the cloud into the current word log and dictionary."""
+        worker.applied = True
+        try:
+            if self.tracker and self.tracker.root_folder == os.path.abspath(worker.local_folder):
+                target = self.tracker
+            else:  # another project was opened while the backup ran
+                target = ProjectTracker(worker.local_folder)
+            merged = worker.merge_into(target.data)
+            if merged != target.data:
+                target.data = merged
+                target.save()
+            worker.remember_sync()
+            merge_custom_words(worker.remote_words)
+        except OSError as err:
+            self.show_toast(f"Couldn't save the synced word log: {err}", duration_ms=7000)
+
+    def _finish_background_work(self):
+        """Let backups finish (within limits) before the window and its threads go away."""
+        deadline = time.monotonic() + 30
+        def _left_ms():
+            return max(0, int((deadline - time.monotonic()) * 1000))
+        for worker in (self._reconnect_worker, self._dry_run_worker):
+            if worker is not None and worker.isRunning():
+                worker.finish_or_cancel(0)
+        worker = self.backup_worker
+        if worker is not None and not worker.applied:
+            worker.finish_or_cancel(_left_ms())
+            self._apply_backup_results(worker)
+        if self.tracker:
+            exit_target = self._effective_backup_remote()
+            if self.backup_on_exit and exit_target and shutil.which("rclone"):
+                worker = CloudBackupWorker(self.tracker.root_folder, exit_target, wordlog=self.tracker.data)
+                worker.start()
+                worker.finish_or_cancel(_left_ms())
+                self._apply_backup_results(worker)
+        if self._update_worker is not None and self._update_worker.isRunning():
+            self._update_worker.wait(7000)  # its network timeout is 6 seconds
+
     def run_cloud_backup(self, silent=False):
-        if not self.tracker:
+        if not self.tracker or (self.backup_worker is not None and self.backup_worker.isRunning()):
             return
         target = self._effective_backup_remote()
         if not target:
@@ -4437,9 +4555,10 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
         self.backup_btn.setEnabled(False)
         self.backup_btn.setText("Backing up...")
         self.stats_label.setText("Backing up to cloud & syncing dictionary...")
-        self.backup_worker = CloudBackupWorker(self.tracker.root_folder, target)
+        self.tracker.flush_time()
+        worker = self.backup_worker = CloudBackupWorker(self.tracker.root_folder, target, wordlog=self.tracker.data)
         def _on_bkp_conflict(newer_list):
-            if not newer_list:
+            if not newer_list or self._closing:
                 return
             sample = "\n".join(f"• {rel} ({mt})" for rel, mt in newer_list[:10])
             extra = f"\n...and {len(newer_list) - 10} more" if len(newer_list) > 10 else ""
@@ -4451,21 +4570,21 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
                 f"{sample}{extra}",
             )
         def _on_bkp_ok(msg):
+            if self._closing:
+                return  # closeEvent merges the results itself
+            self._apply_backup_results(worker)
             self.backup_btn.setEnabled(True)
             self.backup_btn.setText("Backup Now")
             if self.tracker:
-                self.tracker.data = self.tracker._load()
                 self.reload_tree()
             self.refresh_bottom_bar()
-            try:
-                from checker import load_custom_words
-                load_custom_words()
-                self.highlighter.rehighlight()
-            except Exception:
-                pass
+            self.highlighter.rehighlight()
             if not silent:
                 self.show_toast(msg, duration_ms=4500)
         def _on_bkp_fail(err):
+            if self._closing:
+                return
+            self._apply_backup_results(worker)
             self.backup_btn.setEnabled(True)
             self.backup_btn.setText("Backup Now")
             self.refresh_bottom_bar()
@@ -4494,7 +4613,11 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
     def open_find_replace(self):
         if self.tracker:
             self.save_current_chapter()
-            FindReplaceDialog(self, self.tracker.root_folder, self.reload_tree).exec()
+            FindReplaceDialog(self, self.tracker.root_folder, self._after_project_replace).exec()
+
+    def _after_project_replace(self):
+        self._check_external_file_change()
+        self.reload_tree()
 
     def open_snapshots_dialog(self):
         if self.tracker and self.current_rel_path:
@@ -4502,23 +4625,54 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
 
     def open_snapshots_for_rel(self, rel_p):
         full_p = os.path.join(self.tracker.root_folder, rel_p)
-        if rel_p == self.current_rel_path:
+        self.save_current_chapter()
+        in_editor = rel_p == self.current_rel_path and not self._continuous_mode
+        if in_editor:
             cur_txt = self.editor.toPlainText()
         else:
-            with open(full_p, "r", encoding="utf-8", errors="replace") as f:
-                cur_txt = f.read()
+            cur_txt = read_text_file(full_p)
+            if is_encrypted_text(cur_txt):
+                cur_txt = self._unlock_text(rel_p, cur_txt)
+                if cur_txt is None:
+                    return
+        pw = self._session_passphrases.get(rel_p)
+
         def _rest(txt):
-            with open(full_p, "w", encoding="utf-8") as f:
-                f.write(txt)
-            if rel_p == self.current_rel_path:
+            atomic_write_text(full_p, encrypt_text(txt, pw) if pw else txt)
+            if in_editor:
                 self._loading = True
                 self.editor.setPlainText(txt)
                 self._loading = False
+                self.is_dirty = False
+                self._stamp_loaded(self.editor.toPlainText())
+                self.ext_change_bar.setVisible(False)
                 self._sync_all_block_alignments()
                 self._sync_format_bar()
+                self._update_window_title()
+            elif self._continuous_mode:
+                self.continuous_widget.refresh_external()
             self.reload_tree()
-        SnapshotDialog(self, self.tracker.root_folder, rel_p, cur_txt, _rest).exec()
+        SnapshotDialog(self, self.tracker.root_folder, rel_p, cur_txt, _rest, passphrase=pw).exec()
 
+    def _unlock_text(self, rel_p, raw):
+        """Decrypt a locked file's text, asking for the passphrase if needed. None if not unlocked."""
+        pw = self._session_passphrases.get(rel_p)
+        if not pw:
+            pw, ok = QInputDialog.getText(
+                self, "Unlock Encrypted File",
+                f"Enter passphrase to unlock '{os.path.basename(rel_p)}':",
+                QLineEdit.Password,
+            )
+            if not ok or not pw:
+                return None
+        try:
+            content = decrypt_text(raw, pw)
+        except ValueError as err:
+            self._session_passphrases.pop(rel_p, None)
+            QMessageBox.warning(self, "Unlock Failed", str(err))
+            return None
+        self._session_passphrases[rel_p] = pw
+        return content
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -4776,8 +4930,8 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
         save_cfg({"show_notes_pane": self._show_notes_pane})
 
     def refresh_app(self):
-        if self.is_dirty:
-            self.save_current_chapter()
+        was_continuous = self._continuous_mode
+        self.save_current_chapter(leaving=True)
 
         cfg = load_cfg()
         theme_name = cfg.get("theme", self.current_theme)
@@ -4844,6 +4998,8 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
                 self.current_rel_path = None
                 self.current_full_path = None
                 self._open_chapter_rel(active_rel, restore_line=cur_line, restore_scroll=scroll_pos)
+                if was_continuous:
+                    self.toggle_continuous_mode(True, folder=self.continuous_widget.folder_cb.currentData())
             elif active_rel:
                 self._clear_active_editor()
             if self.split_view_act.isChecked():
@@ -4868,6 +5024,15 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
         full_p = os.path.join(self.tracker.root_folder, rel_p)
         if not os.path.isfile(full_p):
             return
+        if self._continuous_mode:
+            # The single editor is stale while Continuous View is showing
+            self.continuous_widget.save_all()
+            self.save_chapter_note()
+            self._continuous_mode = False
+            self._sync_continuous_checks(False)
+            self.center_stack.setCurrentWidget(self.editor_splitter)
+            self.current_rel_path = None
+            self.current_full_path = None
         prev_rel = self.current_rel_path
         if prev_rel and prev_rel != rel_p:
             cur_prev = self.editor.textCursor()
@@ -4880,16 +5045,21 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
             )
             if self.prompt_breadcrumb_on_close and self.isVisible():
                 self._prompt_breadcrumb_for_rel(prev_rel, self.editor.toPlainText(), cur_prev.blockNumber() + 1)
-        self.save_current_chapter()
+        self.save_current_chapter(leaving=True)
         self.save_chapter_note()
+        # Read and unlock before touching any state, so a cancelled unlock leaves
+        # the previous chapter open instead of pairing its text with this file
+        content = read_text_file(full_p)
+        if is_encrypted_text(content):
+            content = self._unlock_text(rel_p, content)
+            if content is None:
+                if not self.current_rel_path:
+                    self._clear_active_editor()
+                self._select_tree_rel(self.current_rel_path)
+                return
+            self.tracker.data["file_totals"][rel_p] = self._count_doc_words(content)
         self.current_rel_path = rel_p
         self.current_full_path = full_p
-        with open(full_p, "r", encoding="utf-8", errors="replace") as f:
-            raw_content = f.read()
-        try:
-            self._current_file_mtime = os.stat(full_p).st_mtime_ns
-        except OSError:
-            self._current_file_mtime = None
         if hasattr(self, "ext_change_bar"):
             self.ext_change_bar.setVisible(False)
         rel_norm = rel_p.replace("\\", "/")
@@ -4898,30 +5068,12 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
         self._recent_opened_rels.insert(0, rel_norm)
         if len(self._recent_opened_rels) > 30:
             self._recent_opened_rels = self._recent_opened_rels[:30]
-        if is_encrypted_text(raw_content):
-            pw = self._session_passphrases.get(rel_p)
-            if not pw:
-                pw, ok = QInputDialog.getText(
-                    self, "Unlock Encrypted File",
-                    f"Enter passphrase to unlock '{os.path.basename(rel_p)}':",
-                    QLineEdit.Password,
-                )
-                if not ok or not pw:
-                    return
-            try:
-                content = decrypt_text(raw_content, pw)
-            except Exception as err:
-                self._session_passphrases.pop(rel_p, None)
-                QMessageBox.warning(self, "Unlock Failed", str(err))
-                return
-            self._session_passphrases[rel_p] = pw
-        else:
-            content = raw_content
         self.editor.set_image_context(base_dir=os.path.dirname(full_p), root_folder=self.tracker.root_folder)
         self._loading = True
         self.editor.setPlainText(content)
         self._loading = False
         self.is_dirty = False
+        self._stamp_loaded(self.editor.toPlainText())
         self._sync_all_block_alignments()
         self._update_typewriter_margins()
         self._sync_format_bar()
@@ -4933,16 +5085,7 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
             self._load_uni_assignment_notes()
         self.update_banner()
         self.refresh_bottom_bar()
-        # Select matching tree item
-        root_it = self.tree.invisibleRootItem()
-        stack = [root_it.child(i) for i in range(root_it.childCount())]
-        while stack:
-            it = stack.pop()
-            if it.data(0, Qt.UserRole) == rel_p:
-                self.tree.setCurrentItem(it)
-                break
-            for j in range(it.childCount()):
-                stack.append(it.child(j))
+        self._select_tree_rel(rel_p)
         # Fall back to per-file local cursor memory when caller didn't request an explicit jump
         saved_cur = None
         if restore_line <= 0 and restore_scroll <= 0:
@@ -4978,6 +5121,16 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
             self._capture_active_tab_state()
             self._refresh_workspace_tab_ui(self._active_tab_idx)
             self._persist_workspace_tabs()
+
+    def _select_tree_rel(self, rel_p):
+        root_it = self.tree.invisibleRootItem()
+        stack = [root_it.child(i) for i in range(root_it.childCount())]
+        while stack:
+            it = stack.pop()
+            if rel_p and it.data(0, Qt.UserRole) == rel_p:
+                self.tree.setCurrentItem(it)
+                return
+            stack.extend(it.child(j) for j in range(it.childCount()))
 
     def _save_last_session(self):
         if not self.tracker:
@@ -6080,7 +6233,7 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
         if want_on and self._corkboard_mode:
             self.toggle_corkboard_mode(False)
         if want_on and self.tracker:
-            self.save_current_chapter()
+            self.save_current_chapter(leaving=True)
             self.save_chapter_note()
             self._continuous_mode = True
             self._sync_continuous_checks(True)
@@ -6141,6 +6294,12 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
                 self._load_uni_assignment_notes()
             self.update_banner()
             self.refresh_bottom_bar()
+
+    def _on_continuous_external_conflict(self, rel_p):
+        self.show_toast(
+            f"{os.path.basename(rel_p)} also changed outside Quire. That version was kept as a snapshot.",
+            duration_ms=9000,
+        )
 
     def _on_continuous_section_saved(self, rel_p, wc):
         self.last_saved_str = datetime.datetime.now().strftime("%H:%M:%S")
@@ -6588,13 +6747,30 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
         if not ok2 or pw1 != pw2:
             QMessageBox.warning(self, "Passphrase Mismatch", "Passphrases did not match.")
             return
+        if self._continuous_mode:
+            self.toggle_continuous_mode(False)
+        if not self.current_rel_path or self._check_external_file_change(before_save=True):
+            self.show_toast("Not encrypted: choose which version to keep first")
+            return
+        prev_pw = self._session_passphrases.get(self.current_rel_path)
         self._session_passphrases[self.current_rel_path] = pw1
-        self.save_current_chapter(show_toast_msg=True)
+        try:
+            self.save_current_chapter(show_toast_msg=True, force=True)
+        except OSError as err:
+            if prev_pw:
+                self._session_passphrases[self.current_rel_path] = prev_pw
+            else:
+                self._session_passphrases.pop(self.current_rel_path, None)
+            QMessageBox.warning(self, "Encryption Failed", str(err))
+            return
         # Offer to remove older plaintext snapshots so no unencrypted copy stays on disk
         safe_name = self.current_rel_path.replace("/", "__").replace(chr(92), "__")
         snap_dir = os.path.join(self.tracker.root_folder, ".snapshots", safe_name)
         if os.path.isdir(snap_dir):
-            snaps = [fn for fn in os.listdir(snap_dir) if fn.lower().endswith(".md")]
+            snaps = [
+                fn for fn in os.listdir(snap_dir)
+                if fn.lower().endswith(".md") and not is_encrypted_text(read_text_file(os.path.join(snap_dir, fn)))
+            ]
             if snaps:
                 ans = QMessageBox.question(
                     self, "Delete Plaintext Snapshots?",
@@ -6602,7 +6778,8 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
                     QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes,
                 )
                 if ans == QMessageBox.Yes:
-                    shutil.rmtree(snap_dir, ignore_errors=True)
+                    for fn in snaps:
+                        os.remove(os.path.join(snap_dir, fn))
         self.show_toast(f"Encrypted {os.path.basename(self.current_rel_path)}")
 
     def remove_current_file_encryption(self):
@@ -6611,25 +6788,41 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
         if self.current_rel_path not in self._session_passphrases:
             QMessageBox.information(self, "Not Encrypted", "Current file is not locked/encrypted in this session.")
             return
+        if self._continuous_mode:
+            self.toggle_continuous_mode(False)
+        if self._check_external_file_change(before_save=True):
+            self.show_toast("Still encrypted: choose which version to keep first")
+            return
         self._session_passphrases.pop(self.current_rel_path, None)
-        self.save_current_chapter(show_toast_msg=True)
+        self.save_current_chapter(show_toast_msg=True, force=True)
         self.show_toast(f"Removed encryption from {os.path.basename(self.current_rel_path)}")
 
     def lock_all_unlocked_files(self):
-        if not self._session_passphrases:
+        if not any(self._passphrases_by_root.values()) and not self._session_passphrases:
             return
-        self.save_current_chapter()
+        self.save_current_chapter(leaving=True)
         if self.current_rel_path in self._session_passphrases:
             self._clear_active_editor()
-        self._session_passphrases.clear()
+        self._forget_passphrases()
+        if self._continuous_mode:
+            self.continuous_widget.reload()
         self.show_toast("Locked all encrypted files")
+
+    def _forget_passphrases(self):
+        for entries in self._passphrases_by_root.values():
+            entries.clear()
+        self._session_passphrases.clear()
 
     def open_git_checkpoints_dialog(self):
         if not self.tracker:
             return
+        self.save_current_chapter()
         def _after_restore(rel_p):
             if rel_p == self.current_rel_path:
-                self._open_chapter_rel(rel_p)
+                if self._continuous_mode:
+                    self.continuous_widget.refresh_external()
+                else:
+                    self._open_chapter_rel(rel_p)
             self.reload_tree()
         dlg = GitCheckpointsDialog(self, self.tracker.root_folder, current_rel=self.current_rel_path, on_changed=_after_restore)
         dlg.exec()
@@ -6637,15 +6830,23 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
     def closeEvent(self, event):
         if hasattr(self, "_tts") and self._tts is not None:
             self._tts.stop()
-        if hasattr(self, "_session_passphrases"):
-            self._session_passphrases.clear()
+        try:
+            self.save_current_chapter(leaving=True)
+            self.save_notes()
+        except OSError as err:
+            QMessageBox.warning(self, "Couldn't Save", f"Quire stayed open because saving failed:\n\n{err}")
+            event.ignore()
+            return
+        if self.tracker and self.current_rel_path and self.prompt_breadcrumb_on_close and self.isVisible():
+            self._prompt_breadcrumb_for_rel(
+                self.current_rel_path, self.editor.toPlainText(), self.editor.textCursor().blockNumber() + 1,
+            )
         if self.spotify_bar is not None:
             self.spotify_bar.shutdown()
+        self._closing = True
         self._save_window_state()
         self.hide()
         QApplication.processEvents()
-        self.save_current_chapter()
-        self.save_notes()
         if self.tracker and self.current_rel_path:
             cur_exit = self.editor.textCursor()
             save_local_cursor_pos(
@@ -6655,8 +6856,8 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
                 cur_exit.positionInBlock(),
                 self.editor.verticalScrollBar().value(),
             )
-            if self.prompt_breadcrumb_on_close and self.isVisible():
-                self._prompt_breadcrumb_for_rel(self.current_rel_path, self.editor.toPlainText(), cur_exit.blockNumber() + 1)
+        # Only after the final save, which needs them to keep locked files locked
+        self._forget_passphrases()
         self._save_last_session()
         if self._ipc_server is not None:
             self._ipc_server.stop()
@@ -6664,25 +6865,13 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
         self._persist_workspace_tabs()
         if self.tracker:
             self.tracker.flush_time()
-            exit_target = self._effective_backup_remote()
-            if self.backup_on_exit and exit_target and shutil.which("rclone"):
-                try:
-                    subprocess.run([
-                        "rclone", "copy", "--update", self.tracker.root_folder, exit_target,
-                        *RCLONE_FILTER_ARGS,
-                    ], capture_output=True, timeout=15, **subprocess_kwargs())
-                except Exception:
-                    pass
-        if self._reconnect_worker is not None and self._reconnect_worker.isRunning():
-            self._reconnect_worker.wait(500)
+        self._finish_background_work()
         if self._companion_win is not None:
             self._companion_win._closing_for_app_exit = True
             self._save_companion_geometry()
             self._companion_win.close()
         if self._sardinia_map_dlg is not None:
             self._sardinia_map_dlg.close()
-        if self._update_worker is not None and self._update_worker.isRunning():
-            self._update_worker.wait(500)
         event.accept()
 
     def _get_current_unchecked_chunks(self):

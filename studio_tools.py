@@ -1,11 +1,10 @@
 import datetime
 import difflib
 import html
-import json
 import os
 import re
 from PySide6.QtCore import Qt, QTimer
-from edition import IS_PUBLIC, atomic_write_json
+from edition import IS_PUBLIC, atomic_write_json, atomic_write_text, load_json_file, read_text_file
 from PySide6.QtGui import QColor, QFont, QTextBlockFormat, QTextCursor
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QHBoxLayout, QHeaderView, QInputDialog, QLabel,
@@ -13,11 +12,17 @@ from PySide6.QtWidgets import (
     QSplitter, QTableWidget, QTableWidgetItem, QTabWidget, QTextEdit, QVBoxLayout, QWidget
 )
 from checker import add_custom_word, analyze_prose, check_word_capitalization, find_misspelled_words, get_suggestions, is_unknown_word
+from feature_pack import decrypt_text, encrypt_text, is_encrypted_text
 from formatting import extract_inline_markers, format_apa7_intext, format_apa7_reference, parse_block
 from modes import estimate_syllables
 
-def create_chapter_snapshot(root_folder, chapter_rel, text, label=""):
-    """Save a timestamped backup snapshot of a chapter under .snapshots/."""
+def create_chapter_snapshot(root_folder, chapter_rel, text, label="", passphrase=None):
+    """Save a timestamped backup snapshot of a chapter under .snapshots/.
+
+    Pass the file's passphrase for a locked chapter so the snapshot is encrypted too.
+    """
+    if passphrase and not is_encrypted_text(text):
+        text = encrypt_text(text, passphrase)
     safe_name = chapter_rel.replace("/", "__").replace(chr(92), "__")
     snap_dir = os.path.join(root_folder, ".snapshots", safe_name)
     os.makedirs(snap_dir, exist_ok=True)
@@ -30,8 +35,7 @@ def create_chapter_snapshot(root_folder, chapter_rel, text, label=""):
         while os.path.exists(os.path.join(snap_dir, f"{ts}{suffix}_{idx}.md")):
             idx += 1
         snap_path = os.path.join(snap_dir, f"{ts}{suffix}_{idx}.md")
-    with open(snap_path, "w", encoding="utf-8") as f:
-        f.write(text)
+    atomic_write_text(snap_path, text)
     return snap_path
 
 class FindReplaceDialog(QDialog):
@@ -101,9 +105,15 @@ class FindReplaceDialog(QDialog):
             return
         rows = []
         total_hits = 0
+        locked = 0
         for fp in self._iter_chapter_files():
-            with open(fp, "r", encoding="utf-8", errors="replace") as f:
-                text = f.read()
+            try:
+                text = read_text_file(fp)
+            except OSError:
+                continue
+            if is_encrypted_text(text):
+                locked += 1
+                continue
             matches = list(pat.finditer(text))
             if matches:
                 total_hits += len(matches)
@@ -117,7 +127,11 @@ class FindReplaceDialog(QDialog):
             c_item.setTextAlignment(Qt.AlignCenter)
             self.results_tbl.setItem(r, 1, c_item)
             self.results_tbl.setItem(r, 2, QTableWidgetItem(prev))
-        self.status_lbl.setText(f"Found {total_hits} match(es) across {len(rows)} chapter(s).")
+        self.status_lbl.setText(f"Found {total_hits} match(es) across {len(rows)} chapter(s)." + self._locked_note(locked))
+
+    @staticmethod
+    def _locked_note(count):
+        return f" Skipped {count} locked file(s)." if count else ""
 
     def run_replace(self):
         pat = self._build_pattern()
@@ -133,25 +147,31 @@ class FindReplaceDialog(QDialog):
             return
         changed_files = 0
         total_repls = 0
+        locked = 0
         for fp in self._iter_chapter_files():
-            with open(fp, "r", encoding="utf-8", errors="replace") as f:
-                text = f.read()
+            try:
+                text = read_text_file(fp)
+            except OSError:
+                continue
+            # Editing ciphertext would make the file impossible to unlock
+            if is_encrypted_text(text):
+                locked += 1
+                continue
             new_text, count = pat.subn(lambda _: repl, text)
             if count > 0:
                 rel = os.path.relpath(fp, self.root_folder)
                 create_chapter_snapshot(self.root_folder, rel, text, label="before_bulk_replace")
-                with open(fp, "w", encoding="utf-8") as f:
-                    f.write(new_text)
+                atomic_write_text(fp, new_text)
                 changed_files += 1
                 total_repls += count
         self.run_search()
-        self.status_lbl.setText(f"Replaced {total_repls} occurrence(s) across {changed_files} chapter(s) (backup snapshots saved).")
+        self.status_lbl.setText(f"Replaced {total_repls} occurrence(s) across {changed_files} chapter(s) (backup snapshots saved)." + self._locked_note(locked))
         if self.on_done_callback:
             self.on_done_callback()
 
 
 class SnapshotDialog(QDialog):
-    def __init__(self, parent, root_folder, chapter_rel, current_text, on_restore_callback):
+    def __init__(self, parent, root_folder, chapter_rel, current_text, on_restore_callback, passphrase=None):
         super().__init__(parent)
         self.setWindowTitle(f"Snapshots — {chapter_rel}")
         self.resize(880, 540)
@@ -159,6 +179,7 @@ class SnapshotDialog(QDialog):
         self.chapter_rel = chapter_rel
         self.current_text = current_text
         self.on_restore_callback = on_restore_callback
+        self._passphrase = passphrase
 
         safe_name = chapter_rel.replace("/", "__").replace(chr(92), "__")
         self.snap_dir = os.path.join(root_folder, ".snapshots", safe_name)
@@ -244,7 +265,7 @@ class SnapshotDialog(QDialog):
             if not ok:
                 return
             label = txt.strip()
-        create_chapter_snapshot(self.root_folder, self.chapter_rel, self.current_text, label=label)
+        create_chapter_snapshot(self.root_folder, self.chapter_rel, self.current_text, label=label, passphrase=self._passphrase)
         self.refresh_list()
 
     def _populate_diff(self, snap_text, cur_text):
@@ -317,16 +338,37 @@ class SnapshotDialog(QDialog):
             return
         fp = cur.data(Qt.UserRole)
         if fp and os.path.exists(fp):
-            with open(fp, "r", encoding="utf-8", errors="replace") as f:
-                snap_text = f.read()
+            snap_text = self._read_snapshot(fp)
+            if snap_text is None:
+                self.preview.setPlainText("This snapshot is locked with a different passphrase.")
+                self.diff_left.clear()
+                self.diff_right.clear()
+                self.diff_summary_lbl.setText("Can't compare a locked snapshot.")
+                return
             self.preview.setPlainText(snap_text)
             self._populate_diff(snap_text, self.current_text)
+
+    def _read_snapshot(self, fp):
+        """Return the snapshot's text, or None if it can't be unlocked."""
+        text = read_text_file(fp)
+        if is_encrypted_text(text):
+            try:
+                return decrypt_text(text, self._passphrase)
+            except ValueError:
+                return None
+        return text
 
     def restore_selected(self):
         cur = self.list_widget.currentItem()
         if not cur:
             return
         fp = cur.data(Qt.UserRole)
+        if not fp or not os.path.exists(fp):
+            return
+        restored_text = self._read_snapshot(fp)
+        if restored_text is None:
+            QMessageBox.warning(self, "Snapshot Locked", "This snapshot is locked with a different passphrase.")
+            return
         ans = QMessageBox.question(
             self, "Restore Snapshot?",
             "Replace current chapter text with this snapshot? (A backup snapshot of your current text will be saved first.)",
@@ -334,8 +376,6 @@ class SnapshotDialog(QDialog):
         )
         if ans == QMessageBox.Yes and fp:
             self.take_snapshot(auto_label="auto_before_restore")
-            with open(fp, "r", encoding="utf-8", errors="replace") as f:
-                restored_text = f.read()
             if self.on_restore_callback:
                 self.on_restore_callback(restored_text)
             self.accept()
@@ -518,8 +558,7 @@ def load_source_library(root_folder):
     lib_p = os.path.join(root_folder, ".notes", "source_library.json")
     if os.path.exists(lib_p):
         try:
-            with open(lib_p, "r", encoding="utf-8", errors="replace") as f:
-                data = json.load(f)
+            data = load_json_file(lib_p, expect=list)
             if isinstance(data, list):
                 return data
         except Exception:
@@ -1567,8 +1606,7 @@ def load_submissions(root_folder):
     fp = _submissions_path(root_folder)
     if os.path.isfile(fp):
         try:
-            with open(fp, "r", encoding="utf-8") as f:
-                raw = json.load(f)
+            raw = load_json_file(fp, expect=list)
             if isinstance(raw, list):
                 return raw
         except Exception:

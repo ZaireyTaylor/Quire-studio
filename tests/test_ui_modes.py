@@ -208,7 +208,7 @@ class TestUIModes(QuireWindowTestCase):
         self.assertEqual(per["widget_header"], "QUIRE PERSONAL")
         self.assertEqual(per["cfg_filename"], "quire.json")
         self.assertEqual(per["dict_filename"], "quire_dict.json")
-        self.assertTrue(modes.MODES["book"]["window_title"].startswith("Quire Personal"))
+        self.assertTrue(modes.MODES["book"]["window_title"].startswith(edition.PROFILE["app_name"]))
         self.assertEqual(pub["cfg_filename"], "quire-studio.json")
         self.assertEqual(pub["dict_filename"], "quire-studio_dict.json")
         self.assertNotEqual(pub["cfg_filename"], per["cfg_filename"])
@@ -298,6 +298,7 @@ class TestUIModes(QuireWindowTestCase):
         self.assertNotIn("--include", backup.RCLONE_FILTER_ARGS)
         self.assertNotIn("--exclude", backup.RCLONE_FILTER_ARGS)
 
+    @unittest.skipIf(edition.IS_PUBLIC, "personal edition only")
     def test_sardinia_personal_touches(self):
         # Personal overlay loads optional private themes, presets, and dictionary terms locally
         overlay = edition.load_personal_overlay()

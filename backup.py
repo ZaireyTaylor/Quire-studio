@@ -1,19 +1,25 @@
 import copy
 import datetime
+import hashlib
 import json
 import os
 import shutil
 import subprocess
 import tempfile
 from PySide6.QtCore import QThread, Signal
-from edition import PROFILE, get_config_file_path, subprocess_kwargs
+from edition import (
+    PROFILE, atomic_write_json, get_config_file_path, load_json_file, subprocess_kwargs,
+)
 
+# The word log is not listed: CloudBackupWorker merges and uploads it separately, and a
+# plain copy would overwrite another computer's counts.
 RCLONE_FILTER_ARGS = [
     "--filter", "+ /.notes/**",
-    "--filter", "+ /.project_wordlog.json",
     "--filter", "- .*/**",
     "--filter", "- .*",
     "--filter", "+ *.[mM][dD]",
+    "--filter", "+ /images/**",
+    "--filter", "+ *.{png,PNG,jpg,JPG,jpeg,JPEG,gif,GIF,webp,WEBP,bmp,BMP,svg,SVG}",
     "--filter", "- *",
 ]
 
@@ -64,7 +70,56 @@ def resolve_project_backup_target(base_remote, project_folder, per_project_subfo
     return f"{trimmed}/{folder_name}"
 
 
-class RcloneReconnectWorker(QThread):
+class _RcloneWorker(QThread):
+    """A QThread whose running rclone process can be stopped, so closing never aborts the app."""
+
+    def __init__(self):
+        super().__init__()
+        self._proc = None
+        self._cancelled = False
+
+    def _rclone(self, cmd, timeout, input_text=None):
+        if self._cancelled:
+            raise RuntimeError("Cancelled")
+        proc = subprocess.Popen(
+            cmd, stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", errors="replace", **subprocess_kwargs(),
+        )
+        self._proc = proc
+        if self._cancelled:
+            proc.kill()
+        try:
+            out, err = proc.communicate(input=input_text, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+            raise
+        finally:
+            self._proc = None
+        if self._cancelled:
+            raise RuntimeError("Cancelled")
+        return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+
+    def cancel(self):
+        self._cancelled = True
+        proc = self._proc
+        if proc is not None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+    def finish_or_cancel(self, wait_ms):
+        """Wait for the worker, then stop it. Return True if it finished by itself."""
+        if self.wait(max(0, int(wait_ms))):
+            return True
+        self.cancel()
+        self.wait(5000)
+        return False
+
+
+class RcloneReconnectWorker(_RcloneWorker):
     finished_ok = Signal(str)
     failed = Signal(str)
 
@@ -80,13 +135,9 @@ class RcloneReconnectWorker(QThread):
             self.failed.emit("Enter a valid rclone remote first (for example: gdrive:Quire/Backup).")
             return
         try:
-            res = subprocess.run(
+            res = self._rclone(
                 ["rclone", "config", "reconnect", self.remote_name, "--auto-confirm"],
-                input="y\ny\n",
-                capture_output=True,
-                text=True,
-                timeout=180,
-                **subprocess_kwargs(),
+                timeout=180, input_text="y\ny\n",
             )
             if res.returncode == 0:
                 self.finished_ok.emit(self.remote_name)
@@ -141,8 +192,20 @@ def _remote_wordlog_path(remote_target):
         return f"{rt}.project_wordlog.json"
     return f"{rt}/.project_wordlog.json"
 
-def merge_wordlog_dicts(local_data, remote_data):
-    """Merge local and remote .project_wordlog.json dicts without losing history or goals."""
+def _wordlog_base_path(project_folder, remote_target):
+    """Where this computer remembers the word log as of its last sync with a remote."""
+    key = f"{os.path.realpath(project_folder)}\n{remote_target.rstrip('/')}"
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+    return get_config_file_path(os.path.join("quire-sync", f"{digest}.json"))
+
+
+def merge_wordlog_dicts(local_data, remote_data, base_data=None):
+    """Merge local and remote .project_wordlog.json dicts without losing history or goals.
+
+    `base_data` is the log as of the last sync. With it, an entry missing from one side is
+    known to have been removed there and stays removed; without it, entries are only added.
+    """
+    base = base_data if isinstance(base_data, dict) else {}
     loc = copy.deepcopy(local_data) if isinstance(local_data, dict) else {}
     rem = remote_data if isinstance(remote_data, dict) else {}
     merged = copy.deepcopy(loc)
@@ -190,49 +253,74 @@ def merge_wordlog_dicts(local_data, remote_data):
     sprints_out.sort(key=lambda e: str(e.get("timestamp", "")))
     merged["sprint_history"] = sprints_out
 
-    # Sorted union of ignored_files and lecture_notes
-    loc_ign = loc.get("ignored_files", []) if isinstance(loc.get("ignored_files"), list) else []
-    rem_ign = rem.get("ignored_files", []) if isinstance(rem.get("ignored_files"), list) else []
-    merged["ignored_files"] = sorted(set(loc_ign) | set(rem_ign))
+    def _as(src, key, kind):
+        return src.get(key) if isinstance(src.get(key), kind) else kind()
 
-    loc_lec = loc.get("lecture_notes", []) if isinstance(loc.get("lecture_notes"), list) else []
-    rem_lec = rem.get("lecture_notes", []) if isinstance(rem.get("lecture_notes"), list) else []
-    merged["lecture_notes"] = sorted(set(loc_lec) | set(rem_lec))
+    for lkey in ("ignored_files", "lecture_notes"):
+        ls, rs, bs = (set(_as(src, lkey, list)) for src in (loc, rem, base))
+        merged[lkey] = sorted((ls & rs) | (ls - bs) | (rs - bs))
 
-    # Preserve local chapter_order, append any remote-only items
-    loc_ord = loc.get("chapter_order", []) if isinstance(loc.get("chapter_order"), list) else []
-    rem_ord = rem.get("chapter_order", []) if isinstance(rem.get("chapter_order"), list) else []
-    ord_out = list(loc_ord)
-    seen_ord = set(ord_out)
-    for p in rem_ord:
+    # Preserve local chapter_order, append remote-only items that weren't removed here
+    ord_out = list(_as(loc, "chapter_order", list))
+    seen_ord = set(ord_out) | set(_as(base, "chapter_order", list))
+    for p in _as(rem, "chapter_order", list):
         if p not in seen_ord:
             seen_ord.add(p)
             ord_out.append(p)
     merged["chapter_order"] = ord_out
 
-    # Merge per-file metadata dicts keeping local values for shared keys
-    for dkey in ("file_totals", "file_statuses", "word_caps", "due_dates"):
-        ld = copy.deepcopy(loc.get(dkey, {})) if isinstance(loc.get(dkey), dict) else {}
-        rd = rem.get(dkey, {}) if isinstance(rem.get(dkey), dict) else {}
-        for fk, fv in rd.items():
-            if fk not in ld:
-                ld[fk] = copy.deepcopy(fv)
-        merged[dkey] = ld
+    # Per-file metadata: a local change wins, then a remote change, then what both agree on
+    for dkey in ("file_totals", "file_statuses", "word_caps", "due_dates", "synopses"):
+        if not any(dkey in src for src in (loc, rem)):
+            continue
+        ld, rd, bd = (_as(src, dkey, dict) for src in (loc, rem, base))
+        out = {}
+        for fk in list(ld) + [k for k in rd if k not in ld]:
+            in_base = fk in bd
+            if fk in ld and not (in_base and ld[fk] == bd[fk]):
+                out[fk] = copy.deepcopy(ld[fk])
+            elif fk in rd and (fk in ld or not in_base):
+                out[fk] = copy.deepcopy(rd[fk])
+        merged[dkey] = out
 
     return merged
 
-class CloudBackupWorker(QThread):
+class CloudBackupWorker(_RcloneWorker):
+    """Back up a project. Local files are only read here.
+
+    The word log and dictionary stay editable while this runs, so their remote copies are
+    left in `remote_wordlog` / `remote_words` for the GUI thread to merge when it finishes.
+    """
     finished_ok = Signal(str)
     failed = Signal(str)
     conflict_warning = Signal(list)
 
-    def __init__(self, local_folder, remote_target):
+    def __init__(self, local_folder, remote_target, wordlog=None):
         super().__init__()
         self.local_folder = local_folder
         self.remote_target = remote_target
+        self._wordlog = copy.deepcopy(wordlog) if wordlog is not None else None
+        self._base_path = _wordlog_base_path(local_folder, remote_target)
+        self.base_wordlog = load_json_file(self._base_path)
+        self.uploaded_wordlog = None
+        self.applied = False  # set by the GUI thread once the results are merged
+        self.remote_wordlog = None
+        self.remote_words = []
+
+    def merge_into(self, live_wordlog):
+        """Return the current word log with what the backup found in the cloud merged in."""
+        if self.remote_wordlog is None:
+            return live_wordlog
+        return merge_wordlog_dicts(live_wordlog, self.remote_wordlog, self.base_wordlog)
+
+    def remember_sync(self):
+        """Record what is now in the cloud. Call once the merged log is saved locally."""
+        if self.uploaded_wordlog is not None:
+            os.makedirs(os.path.dirname(self._base_path), exist_ok=True)
+            atomic_write_json(self._base_path, self.uploaded_wordlog, indent=2)
 
     def _check_remote_newer_files(self):
-        res = subprocess.run(["rclone", "lsjson", "--recursive", self.remote_target], capture_output=True, text=True, timeout=60, **subprocess_kwargs())
+        res = self._rclone(["rclone", "lsjson", "--recursive", self.remote_target], timeout=60)
         if res.returncode != 0 or not res.stdout.strip():
             return []
         entries = json.loads(res.stdout)
@@ -258,78 +346,51 @@ class CloudBackupWorker(QThread):
                 continue
         return newer
 
+    def _fetch_json(self, remote_path, tmpdir, what):
+        """Download and parse a remote JSON file. None if it doesn't exist yet or is unreadable."""
+        tmp_file = os.path.join(tmpdir, "remote.json")
+        dl = self._rclone(["rclone", "copyto", remote_path, tmp_file], timeout=60)
+        if not os.path.exists(tmp_file):
+            if dl.returncode != 0 and "not found" not in (dl.stderr or "").lower():
+                raise RuntimeError(dl.stderr.strip() or f"Failed to fetch remote {what}")
+            return None
+        try:
+            with open(tmp_file, "r", encoding="utf-8", errors="replace") as f:
+                return json.load(f)
+        except ValueError:
+            return None
+
+    def _upload_json(self, data, remote_path, tmpdir, what):
+        tmp_file = os.path.join(tmpdir, "upload.json")
+        with open(tmp_file, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+        ul = self._rclone(["rclone", "copyto", tmp_file, remote_path], timeout=60)
+        if ul.returncode != 0:
+            raise RuntimeError(ul.stderr.strip() or f"Failed to upload {what}")
+
     def _sync_wordlog(self):
-        local_wl = os.path.join(self.local_folder, ".project_wordlog.json")
-        remote_wl = _remote_wordlog_path(self.remote_target)
-        local_data = {}
-        if os.path.exists(local_wl):
-            try:
-                with open(local_wl, "r", encoding="utf-8", errors="replace") as f:
-                    local_data = json.load(f)
-            except Exception:
-                local_data = {}
-
-        remote_data = None
+        local_data = self._wordlog
+        if local_data is None:
+            local_data = load_json_file(os.path.join(self.local_folder, ".project_wordlog.json")) or {}
+        remote_path = _remote_wordlog_path(self.remote_target)
         with tempfile.TemporaryDirectory() as tmpdir:
-            tmp_file = os.path.join(tmpdir, ".project_wordlog.json")
-            dl = subprocess.run(["rclone", "copyto", remote_wl, tmp_file], capture_output=True, text=True, timeout=60, **subprocess_kwargs())
-            if os.path.exists(tmp_file):
-                try:
-                    with open(tmp_file, "r", encoding="utf-8", errors="replace") as f:
-                        remote_data = json.load(f)
-                except Exception:
-                    remote_data = None
-            elif dl.returncode != 0 and "not found" not in (dl.stderr or "").lower():
-                raise RuntimeError(dl.stderr.strip() or "Failed to fetch remote wordlog")
-
-            merged = merge_wordlog_dicts(local_data, remote_data) if remote_data is not None else local_data
-            if merged != local_data or (remote_data is not None and not os.path.exists(local_wl)):
-                with open(local_wl, "w", encoding="utf-8") as f:
-                    json.dump(merged, f, indent=2)
-            if os.path.exists(local_wl):
-                ul = subprocess.run(["rclone", "copyto", local_wl, remote_wl], capture_output=True, text=True, timeout=60, **subprocess_kwargs())
-                if ul.returncode != 0:
-                    raise RuntimeError(ul.stderr.strip() or "Failed to upload merged wordlog")
+            remote = self._fetch_json(remote_path, tmpdir, "wordlog")
+            if isinstance(remote, dict):
+                self.remote_wordlog = remote
+                local_data = merge_wordlog_dicts(local_data, remote, self.base_wordlog)
+            if local_data:
+                self._upload_json(local_data, remote_path, tmpdir, "merged wordlog")
+                self.uploaded_wordlog = local_data
 
     def _sync_dictionary(self):
-        df = PROFILE["dict_filename"]
-        local_dict = get_config_file_path(df)
-        remote_dict = _remote_dict_path(self.remote_target)
-
-        local_raw = []
-        local_words = []
-        if os.path.exists(local_dict):
-            try:
-                with open(local_dict, "r", encoding="utf-8", errors="replace") as f:
-                    local_raw = json.load(f)
-                local_words = _extract_words(local_raw)
-            except Exception:
-                local_words = []
-
-        remote_words = []
+        local_raw = load_json_file(get_config_file_path(PROFILE["dict_filename"]), expect=(list, dict))
+        remote_path = _remote_dict_path(self.remote_target)
         with tempfile.TemporaryDirectory() as tmpdir:
-            tmp_file = os.path.join(tmpdir, df)
-            dl = subprocess.run(["rclone", "copyto", remote_dict, tmp_file], capture_output=True, text=True, timeout=60, **subprocess_kwargs())
-            if os.path.exists(tmp_file):
-                try:
-                    with open(tmp_file, "r", encoding="utf-8", errors="replace") as f:
-                        remote_words = _extract_words(json.load(f))
-                except Exception:
-                    remote_words = []
-            elif dl.returncode != 0 and "not found" not in (dl.stderr or "").lower():
-                raise RuntimeError(dl.stderr.strip() or "Failed to fetch remote dictionary")
-
-            merged = merge_dict_words(local_words, remote_words)
-            if merged != local_words or not os.path.exists(local_dict):
-                os.makedirs(os.path.dirname(local_dict), exist_ok=True)
-                out_data = {"words": merged} if isinstance(local_raw, dict) else merged
-                with open(local_dict, "w", encoding="utf-8") as f:
-                    json.dump(out_data, f, indent=2)
-
+            self.remote_words = _extract_words(self._fetch_json(remote_path, tmpdir, "dictionary"))
+            merged = merge_dict_words(_extract_words(local_raw), self.remote_words)
             if merged:
-                ul = subprocess.run(["rclone", "copyto", local_dict, remote_dict], capture_output=True, text=True, timeout=60, **subprocess_kwargs())
-                if ul.returncode != 0:
-                    raise RuntimeError(ul.stderr.strip() or "Failed to upload dictionary")
+                out = {"words": merged} if isinstance(local_raw, dict) else merged
+                self._upload_json(out, remote_path, tmpdir, "dictionary")
 
     def run(self):
         if not shutil.which("rclone"):
@@ -354,7 +415,7 @@ class CloudBackupWorker(QThread):
                 "rclone", "copy", "--update", self.local_folder, self.remote_target,
                 *RCLONE_FILTER_ARGS,
             ]
-            res = subprocess.run(cmd, capture_output=True, text=True, timeout=180, **subprocess_kwargs())
+            res = self._rclone(cmd, timeout=600)
             if res.returncode == 0:
                 try:
                     self._sync_dictionary()
@@ -372,7 +433,7 @@ class CloudBackupWorker(QThread):
             self.failed.emit(str(e))
 
 
-class RcloneDryRunWorker(QThread):
+class RcloneDryRunWorker(_RcloneWorker):
     finished_ok = Signal(str)
     failed = Signal(str)
 
@@ -394,7 +455,7 @@ class RcloneDryRunWorker(QThread):
                 self.local_folder, self.remote_target,
                 *RCLONE_FILTER_ARGS,
             ]
-            res = subprocess.run(cmd, capture_output=True, text=True, timeout=60, **subprocess_kwargs())
+            res = self._rclone(cmd, timeout=60)
             if res.returncode != 0:
                 self.failed.emit((res.stderr or res.stdout or "").strip() or "Dry-run failed")
                 return

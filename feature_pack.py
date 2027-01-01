@@ -51,6 +51,11 @@ def _safe_id(rel_path):
     return str(rel_path or "").replace("/", "__").replace("\\", "__").strip("_")
 
 
+def _sidecar_name(rel_path):
+    # Must match QuireWindow._chapter_note_path, including any leading underscores
+    return str(rel_path or "").replace("/", "__").replace("\\", "__")
+
+
 def move_to_project_trash(root_folder, rel_path, tracker=None):
     """Move a project Markdown file (plus sidecar note & metadata) into `.trash/`."""
     rel_norm = str(rel_path or "").replace("\\", "/").lstrip("/")
@@ -72,7 +77,7 @@ def move_to_project_trash(root_folder, rel_path, tracker=None):
     dest_file = os.path.join(entry_dir, "content.md")
     shutil.move(src_full, dest_file)
 
-    sidecar_src = os.path.join(root_folder, ".notes", "chapters", f"{safe_name}.md")
+    sidecar_src = os.path.join(root_folder, ".notes", "chapters", f"{_sidecar_name(rel_norm)}.md")
     has_sidecar = False
     if os.path.isfile(sidecar_src):
         shutil.move(sidecar_src, os.path.join(entry_dir, "sidecar.md"))
@@ -86,6 +91,7 @@ def move_to_project_trash(root_folder, rel_path, tracker=None):
         "stage": None,
         "word_cap": None,
         "due_date": None,
+        "synopsis": "",
         "is_ignored": False,
         "is_lecture_note": False,
     }
@@ -94,6 +100,7 @@ def move_to_project_trash(root_folder, rel_path, tracker=None):
         meta["stage"] = d.get("file_statuses", {}).get(rel_norm)
         meta["word_cap"] = d.get("word_caps", {}).get(rel_norm)
         meta["due_date"] = d.get("due_dates", {}).get(rel_norm)
+        meta["synopsis"] = (d.get("synopses") or {}).get(rel_norm, "")
         meta["is_ignored"] = rel_norm in (d.get("ignored_files") or [])
         meta["is_lecture_note"] = rel_norm in (d.get("lecture_notes") or [])
         tracker.remove_file_metadata(rel_norm)
@@ -152,7 +159,7 @@ def restore_from_project_trash(root_folder, entry_id, tracker=None):
     if os.path.isfile(sidecar_bak):
         ch_dir = os.path.join(root_folder, ".notes", "chapters")
         os.makedirs(ch_dir, exist_ok=True)
-        shutil.move(sidecar_bak, os.path.join(ch_dir, f"{_safe_id(orig_rel)}.md"))
+        shutil.move(sidecar_bak, os.path.join(ch_dir, f"{_sidecar_name(orig_rel)}.md"))
 
     if tracker is not None:
         if meta.get("stage"):
@@ -161,6 +168,8 @@ def restore_from_project_trash(root_folder, entry_id, tracker=None):
             tracker.set_word_cap(orig_rel, meta["word_cap"])
         if meta.get("due_date"):
             tracker.set_due_date(orig_rel, meta["due_date"])
+        if meta.get("synopsis"):
+            tracker.set_synopsis(orig_rel, meta["synopsis"])
         if meta.get("is_ignored") and not tracker.is_ignored(orig_rel):
             tracker.toggle_ignore(orig_rel)
         if meta.get("is_lecture_note") and not tracker.is_lecture_note(orig_rel):

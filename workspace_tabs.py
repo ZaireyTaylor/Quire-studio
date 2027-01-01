@@ -169,7 +169,7 @@ class WorkspaceTabsMixin:
         if not (0 <= index < len(self.workspace_sessions)):
             return
         if index == self._active_tab_idx:
-            self.save_current_chapter()
+            self.save_current_chapter(leaving=True)
             self.save_notes()
             if self.tracker:
                 self.tracker.flush_time()
@@ -239,7 +239,7 @@ class WorkspaceTabsMixin:
         try:
             if save_outgoing and 0 <= self._active_tab_idx < len(self.workspace_sessions):
                 self._capture_active_tab_state()
-                self.save_current_chapter()
+                self.save_current_chapter(leaving=True)
                 self.save_notes()
                 if self.tracker:
                     self.tracker.flush_time()
@@ -268,6 +268,7 @@ class WorkspaceTabsMixin:
                 sess["folder"] = ""
                 sess["rel_path"] = ""
                 cfg = get_mode_cfg(target_mode)
+                self._leave_project_views()
                 self.tracker = None
                 self.current_rel_path = None
                 self.current_full_path = None

@@ -179,7 +179,9 @@ def main():
     wid_exe_src = os.path.join(wid_dist, wid_exe_name)
     if os.path.isfile(wid_exe_src):
         shutil.copy2(wid_exe_src, os.path.join(app_dist, wid_exe_name))
-    shutil.copy2(os.path.join(ROOT, "tracker.py"), os.path.join(app_dist, "tracker.py"))
+    # tracker.py plus the modules it imports, so it can be run on its own
+    for name in ("tracker.py", "edition.py", "formatting.py", "focus_state.py"):
+        shutil.copy2(os.path.join(ROOT, name), os.path.join(app_dist, name))
     shutil.rmtree(wid_dist, ignore_errors=True)
 
     _strip_personal_files(app_dist)

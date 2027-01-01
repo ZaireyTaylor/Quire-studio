@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import shutil
@@ -217,7 +218,12 @@ def load_personal_overlay():
 
 
 def atomic_write_text(path, text):
-    """Write UTF-8 text atomically via a sibling temp file and os.replace."""
+    """Write UTF-8 text atomically via a sibling temp file and os.replace.
+
+    Symlinks are followed so the link survives, and existing file permissions are kept.
+    """
+    if os.path.islink(path):
+        path = os.path.realpath(path)
     parent = os.path.dirname(path)
     if parent:
         os.makedirs(parent, exist_ok=True)
@@ -226,6 +232,11 @@ def atomic_write_text(path, text):
         with open(tmp_path, "w", encoding="utf-8") as f:
             f.write(text)
             f.flush()
+        if os.path.exists(path):
+            try:
+                shutil.copymode(path, tmp_path)
+            except OSError:
+                pass
         os.replace(tmp_path, path)
     except Exception:
         if os.path.exists(tmp_path):
@@ -234,6 +245,60 @@ def atomic_write_text(path, text):
             except OSError:
                 pass
         raise
+
+
+def read_text_file(path):
+    """Read a text file without losing characters when it isn't UTF-8.
+
+    Falls back to UTF-16 (by BOM), then Windows-1252, then Latin-1. Line endings
+    are normalised to "\\n" like Python's text mode.
+    """
+    with open(path, "rb") as f:
+        raw = f.read()
+    encodings = ["utf-8-sig", "cp1252"]
+    if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        encodings.insert(0, "utf-16")
+    text = None
+    for enc in encodings:
+        try:
+            text = raw.decode(enc)
+            break
+        except UnicodeError:
+            continue
+    if text is None:
+        text = raw.decode("latin-1")
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def load_json_file(path, expect=dict, on_corrupt=None):
+    """Load JSON, or return None if the file is missing or unusable.
+
+    An unreadable file is copied to `<name>.corrupt-<hash>` first, so a later save
+    can't destroy the only copy. `on_corrupt` is called with the copy's path.
+    """
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+    except OSError:
+        return None
+    try:
+        data = json.loads(raw.decode("utf-8"))
+        if isinstance(data, expect):
+            return data
+    except ValueError:
+        pass
+    if not raw.strip():
+        return None
+    keep = f"{path}.corrupt-{hashlib.sha256(raw).hexdigest()[:8]}"
+    try:
+        if not os.path.exists(keep):
+            with open(keep, "wb") as f:
+                f.write(raw)
+    except OSError:
+        return None
+    if on_corrupt is not None:
+        on_corrupt(keep)
+    return None
 
 
 def atomic_write_json(path, data, indent=2):

@@ -10,9 +10,10 @@ from PySide6.QtWidgets import (
 )
 
 from checker import SpellHighlighter
-from edition import atomic_write_text
+from edition import atomic_write_text, read_text_file
 from feature_pack import decrypt_text, encrypt_text, is_encrypted_text
 from inline_images import MarkdownImageTextEdit, save_qimage_to_project
+from studio_tools import create_chapter_snapshot
 from tracker import count_words
 
 
@@ -60,6 +61,7 @@ class _SectionBlock(QFrame):
     section_focused = Signal(str)
     section_saved = Signal(str, int)
     open_solo_requested = Signal(str)
+    external_conflict = Signal(str)
 
     def __init__(
         self,
@@ -91,6 +93,8 @@ class _SectionBlock(QFrame):
         self._dirty = False
         self._loading = False
         self._locked = False
+        self._passphrase = None
+        self._disk_mtime = None
         self.editor = None
         self._highlighter = None
         self._locked_bar = None
@@ -156,18 +160,47 @@ class _SectionBlock(QFrame):
 
     def _read_raw_disk(self):
         try:
-            with open(self.full_path, "r", encoding="utf-8", errors="replace") as f:
-                return f.read()
+            self._disk_mtime = os.stat(self.full_path).st_mtime_ns
+            return read_text_file(self.full_path)
         except OSError:
+            self._disk_mtime = None
             return ""
 
+    def _changed_on_disk(self):
+        if self._disk_mtime is None:
+            return False
+        try:
+            return os.stat(self.full_path).st_mtime_ns != self._disk_mtime
+        except OSError:
+            return False
+
+    def reload_if_changed(self):
+        """Pick up an outside edit when this section has no unsaved changes."""
+        if self._dirty or not self._changed_on_disk():
+            return False
+        self._load_from_disk()
+        self.apply_theme(self._theme)
+        return True
+
+    def _note_unlocked_words(self, text):
+        # The locked file's stored count may be stale; unlocking is not writing
+        if self._tracker is not None:
+            self._tracker.data.setdefault("file_totals", {})[self.rel_p] = count_words(
+                text,
+                exclude_references=(self._app_mode in ("uni", "research")),
+                exclude_cover=(self._app_mode in ("uni", "research")),
+            )
+
     def _load_from_disk(self):
+        self._passphrase = None
         raw = self._read_raw_disk()
         if is_encrypted_text(raw):
             pw = self._session_passphrases.get(self.rel_p)
             if pw:
                 try:
                     text = decrypt_text(raw, pw)
+                    self._passphrase = pw
+                    self._note_unlocked_words(text)
                     self._mount_editor(text)
                     return
                 except Exception:
@@ -227,6 +260,8 @@ class _SectionBlock(QFrame):
         except Exception:
             return False
         self._session_passphrases[self.rel_p] = passphrase
+        self._passphrase = passphrase
+        self._note_unlocked_words(text)
         self._mount_editor(text)
         self.apply_theme(self._theme)
         self.section_focused.emit(self.rel_p)
@@ -393,10 +428,20 @@ class _SectionBlock(QFrame):
             return False
         text = self.editor.toPlainText()
         out_text = text
-        pw = self._session_passphrases.get(self.rel_p)
+        pw = self._session_passphrases.get(self.rel_p) or self._passphrase
         if pw:
             out_text = encrypt_text(text, pw)
+        conflict = self._changed_on_disk()
+        if conflict:
+            # Keep the other version as a snapshot before writing ours
+            create_chapter_snapshot(
+                self.root_folder, self.rel_p, read_text_file(self.full_path), label="changed_outside_quire",
+            )
         atomic_write_text(self.full_path, out_text)
+        try:
+            self._disk_mtime = os.stat(self.full_path).st_mtime_ns
+        except OSError:
+            self._disk_mtime = None
         wc = count_words(
             text,
             exclude_references=(self._app_mode in ("uni", "research")),
@@ -408,6 +453,8 @@ class _SectionBlock(QFrame):
         if self._tracker is not None:
             self._tracker.update_chapter_words(self.rel_p, wc)
         self.section_saved.emit(self.rel_p, wc)
+        if conflict:
+            self.external_conflict.emit(self.rel_p)
         return True
 
     def apply_theme(self, theme):
@@ -471,6 +518,7 @@ class ContinuousViewWidget(QWidget):
         on_section_focused=None,
         on_section_saved=None,
         on_create_first=None,
+        on_external_conflict=None,
     ):
         super().__init__(parent)
         self.setMinimumWidth(0)
@@ -479,6 +527,7 @@ class ContinuousViewWidget(QWidget):
         self._on_section_focused = on_section_focused
         self._on_section_saved = on_section_saved
         self._on_create_first = on_create_first
+        self._on_external_conflict = on_external_conflict
         self._find_matches = []  # list of (block, start, end)
         self._find_idx = -1
         self._tracker = None
@@ -643,6 +692,26 @@ class ContinuousViewWidget(QWidget):
             inline_images_enabled=self._inline_images_enabled,
         )
 
+    def refresh_external(self):
+        """Reload sections changed outside Quire that have no unsaved edits."""
+        changed = [blk.rel_p for blk in list(self._blocks) if blk.reload_if_changed()]
+        if changed:
+            self._refresh_summary()
+        return changed
+
+    def sync_files(self):
+        """Rebuild the sections after files were added, moved, renamed or removed."""
+        before = list(self._all_rels)
+        self._collect_files()
+        if self._all_rels != before:
+            self.reload()
+
+    def close_project(self):
+        self.save_all()
+        self._clear_sections()
+        self._all_rels = []
+        self._tracker = None
+
     def _collect_files(self):
         self._all_rels = []
         if self._tracker is None:
@@ -723,6 +792,8 @@ class ContinuousViewWidget(QWidget):
             blk.section_focused.connect(self._handle_section_focused)
             blk.section_saved.connect(self._handle_section_saved)
             blk.open_solo_requested.connect(self._handle_open_solo)
+            if self._on_external_conflict is not None:
+                blk.external_conflict.connect(self._on_external_conflict)
             self._col_lay.addWidget(blk)
             self._blocks.append(blk)
             self._blocks_by_rel[rel_p] = blk

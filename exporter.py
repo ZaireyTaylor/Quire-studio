@@ -12,8 +12,9 @@ from PySide6.QtGui import (
     QTextDocumentFragment, QTextFormat
 )
 from PySide6.QtPrintSupport import QPrintDialog, QPrintPreviewDialog, QPrinter
-from edition import PROFILE, atomic_write_text, default_serif_font, subprocess_kwargs
+from edition import PROFILE, atomic_write_text, default_serif_font, read_text_file, subprocess_kwargs
 from formatting import DEFAULT_TEXT_STYLES, parse_block, strip_gm_blocks, strip_inline_markers
+from inline_images import IMAGE_MD_RE, resolve_markdown_image_path
 from tracker import count_words
 
 DEFAULT_EXPORT_PRESETS = {
@@ -109,6 +110,65 @@ _PRINT_CALLOUT_COLORS = {
     "WARNING": ("#d97706", "#fffbeb"),
     "CAUTION": ("#dc2626", "#fef2f2"),
 }
+
+
+def _absolute_image_links(md_text, base_dir, root_folder):
+    """Point local image links at absolute paths, since chapters in different folders are joined."""
+    def _sub(m):
+        found = resolve_markdown_image_path(m.group(2), base_dir=base_dir, root_folder=root_folder)
+        if not found:
+            return m.group(0)
+        return f"![{m.group(1)}](<{found.replace(os.sep, '/')}>)"
+    return IMAGE_MD_RE.sub(_sub, md_text)
+
+
+def _relative_image_links(md_text, out_dir):
+    """Turn absolute image links back into links relative to an exported Markdown file."""
+    def _sub(m):
+        target = m.group(2).strip()
+        target = target[1:-1] if target.startswith("<") and target.endswith(">") else target
+        if not os.path.isabs(target) or not os.path.isfile(target):
+            return m.group(0)
+        try:
+            rel = os.path.relpath(target, out_dir).replace(os.sep, "/")
+        except ValueError:  # another Windows drive
+            return m.group(0)
+        return f"![{m.group(1)}](<{rel}>)" if " " in rel else f"![{m.group(1)}]({rel})"
+    return IMAGE_MD_RE.sub(_sub, md_text)
+
+
+_ODT_BREAK_STYLE = "QuirePageBreak"
+_PANDOC_PAGE_BREAKS = {
+    ".docx": "```{=openxml}\n<w:p><w:r><w:br w:type=\"page\"/></w:r></w:p>\n```",
+    ".odt": f"```{{=opendocument}}\n<text:p text:style-name=\"{_ODT_BREAK_STYLE}\"/>\n```",
+    ".epub": "```{=html}\n<div style=\"page-break-after: always; break-after: page;\"></div>\n```",
+}
+
+
+def _define_odt_page_break_style(odt_path):
+    """Add the page break style that the raw ODT breaks refer to."""
+    style = (
+        f'<style:style style:name="{_ODT_BREAK_STYLE}" style:family="paragraph">'
+        '<style:paragraph-properties fo:break-before="page"/></style:style>'
+    )
+    with zipfile.ZipFile(odt_path, "r") as zin:
+        items = [(item, zin.read(item.filename)) for item in zin.infolist()]
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zout:
+        for item, data in items:
+            if item.filename == "content.xml":
+                xml = data.decode("utf-8")
+                if "</office:automatic-styles>" in xml:
+                    xml = xml.replace("</office:automatic-styles>", style + "</office:automatic-styles>", 1)
+                else:
+                    xml = re.sub(
+                        r"<office:automatic-styles\s*/>",
+                        f"<office:automatic-styles>{style}</office:automatic-styles>", xml, count=1,
+                    )
+                data = xml.encode("utf-8")
+            zout.writestr(item, data)
+    with open(odt_path, "wb") as f:
+        f.write(buf.getvalue())
 
 
 def _render_mermaid_to_qimage(raw_code, max_width=560):
@@ -392,15 +452,18 @@ def export_markdown_to_doc(
     if low.endswith(".pdf"):
         _render_pdf(md_text, output_path, page_size_name, academic_style, text_styles=text_styles, book_paragraph_style=book_paragraph_style)
         return
-    clean_md = md_text.replace(PB, "---")
     if low.endswith(".md"):
-        with open(output_path, "w", encoding="utf-8") as f:
-            f.write(clean_md)
+        out_dir = os.path.dirname(os.path.abspath(output_path))
+        atomic_write_text(output_path, _relative_image_links(md_text.replace(PB, "---"), out_dir))
         return
+    clean_md = md_text
     ref_path = None
     with tempfile.TemporaryDirectory() as media_tmp:
         if "```" in clean_md:
             clean_md = _replace_mermaid_blocks_with_pngs(clean_md, media_tmp)
+        page_break = _PANDOC_PAGE_BREAKS.get(os.path.splitext(low)[1], "---")
+        has_breaks = PB in clean_md
+        clean_md = clean_md.replace(PB, f"\n\n{page_break}\n\n")
         tmp_path = os.path.join(media_tmp, "export_input.md")
         with open(tmp_path, "w", encoding="utf-8") as tmp:
             tmp.write(clean_md)
@@ -424,6 +487,8 @@ def export_markdown_to_doc(
             res = subprocess.run(cmd, capture_output=True, text=True, **subprocess_kwargs())
             if res.returncode != 0:
                 raise RuntimeError(res.stderr or "Pandoc export failed")
+            if has_breaks and low.endswith(".odt"):
+                _define_odt_page_break_style(output_path)
         finally:
             if ref_path and os.path.exists(ref_path):
                 os.remove(ref_path)
@@ -488,13 +553,13 @@ def _collect_md_sections(root_folder, base_dir, ignored, include_headings, acade
             if "lecture notes" in [p.lower() for p in rel_p.replace("\\", "/").split("/")[:-1]]:
                 continue
             title = os.path.splitext(fn)[0]
-            with open(full_p, "r", encoding="utf-8", errors="replace") as f:
-                raw_body = f.read()
+            raw_body = read_text_file(full_p)
             if raw_body.lstrip().startswith("QUIRE-ENC-V1:"):
                 continue
             if strip_gm:
                 raw_body = strip_gm_blocks(raw_body)
             body = strip_inline_markers(raw_body).strip()
+            body = _absolute_image_links(body, dirpath, root_folder)
             total_words += count_words(body, exclude_references=academic_style, exclude_cover=academic_style)
             chunk = []
             if include_headings and not dir_heading_added and rel_dir != "." and not rel_dir.startswith("."):
@@ -516,13 +581,13 @@ def compile_export_markdown(root_folder, scope="book", arc_name="", chapter_rel=
     if scope == "chapter" and chapter_rel:
         full_p = os.path.join(root_folder, chapter_rel)
         title = os.path.splitext(os.path.basename(chapter_rel))[0]
-        with open(full_p, "r", encoding="utf-8", errors="replace") as f:
-            raw_body = f.read()
+        raw_body = read_text_file(full_p)
         if raw_body.lstrip().startswith("QUIRE-ENC-V1:"):
             raise ValueError("This file is encrypted. Unlock it before exporting.")
         if strip_gm:
             raw_body = strip_gm_blocks(raw_body)
         body = strip_inline_markers(raw_body).strip()
+        body = _absolute_image_links(body, os.path.dirname(full_p), root_folder)
         total_words = count_words(body, exclude_references=academic_style, exclude_cover=academic_style)
         heading = ((f"# {title}" if academic_style else f"## {title}") + nl + nl) if include_headings else ""
         sections.append(heading + body)

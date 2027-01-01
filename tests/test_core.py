@@ -90,7 +90,7 @@ class TestCheckerAndBackup(unittest.TestCase):
         self.assertEqual(merged["daily"]["2026-12-20"]["seconds"], 900.0)
         self.assertEqual(merged["lecture_notes"], ["w1.md", "w2.md"])
         self.assertEqual(merged["chapter_order"], ["a.md", "b.md"])
-        self.assertEqual(backup._remote_dict_path("gdrive:Quire/Backup"), "gdrive:Quire/quire_dict.json")
+        self.assertEqual(backup._remote_dict_path("gdrive:Quire/Backup"), f"gdrive:Quire/{edition.PROFILE['dict_filename']}")
         self.assertEqual(
             backup.merge_dict_words(["mara", "valerian", "Oakhaven"], ["Mara", "oakhaven", "Kael"]),
             ["Kael", "Mara", "Oakhaven", "valerian"],

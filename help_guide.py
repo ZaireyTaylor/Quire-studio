@@ -61,11 +61,12 @@ Use the **Workspace Tab Bar** (`+` button) to keep more than one project or mode
 - The activity timer pauses itself after 15 seconds with no typing (`[IDLE]`).
 - Autosave runs 3 seconds after you pause typing and once a minute while you write.
 - Saves write to a temp file and swap in place so a crash won't corrupt a file.
-- If a file changes on disk while you have unsaved edits, a bar asks whether to reload or keep your edits.
+- If a file changes on disk while you have unsaved edits, a bar asks whether to reload or keep your edits. If you leave the chapter without choosing, your edits are saved beside it as "(unsaved edits ...)".
 - Deleted files go to `.trash/` along with their notes. Restore them from **Project > Trash / Restore Deleted...**.
-- **Write > Privacy & File Lock** lets you password-encrypt sensitive files.
+- **Write > Privacy & File Lock** lets you password-encrypt sensitive files. They stay encrypted on disk while you edit, and so do any new snapshots. Find & Replace across the project skips them.
 - **Project > Git Checkpoints...** gives you optional local commits and diffs.
-- Cloud backups use `rclone` with per-project subfolders, a dry-run preview (**Preview Upload**), and a reconnect prompt if your login expires.
+- If a settings file or the word log can't be read, a copy is kept next to it with `.corrupt-` in the name.
+- Cloud backups use `rclone` and cover your Markdown files, notes, word log and images, with per-project subfolders, a dry-run preview (**Preview Upload**), and a reconnect prompt if your login expires.
 """
 
         markers_md = """# Markers, [[Links]] & #Tags

@@ -1,4 +1,3 @@
-import json
 import os
 import re
 import uuid
@@ -9,7 +8,7 @@ from PySide6.QtWidgets import (
     QLabel, QLineEdit, QMenu, QMessageBox, QPushButton, QStyledItemDelegate, QTableWidget, QTableWidgetItem,
     QVBoxLayout, QWidget
 )
-from edition import atomic_write_json
+from edition import atomic_write_json, load_json_file
 
 CHAR_PALETTE = [
     "#89b4fa", "#a6e3a1", "#fab387", "#cba6f7", "#f38ba8",
@@ -25,8 +24,7 @@ def load_story_timeline(root_folder):
     p = _timeline_path(root_folder)
     if os.path.exists(p):
         try:
-            with open(p, "r", encoding="utf-8") as f:
-                data = json.load(f)
+            data = load_json_file(p)
             if isinstance(data, dict):
                 chars = data.get("characters", [])
                 pts = data.get("points", [])

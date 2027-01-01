@@ -1,4 +1,3 @@
-import json
 import math
 import os
 import random
@@ -11,7 +10,7 @@ from PySide6.QtWidgets import (
     QLabel, QLineEdit, QMenu, QPushButton, QScrollArea,
     QTableWidget, QTableWidgetItem, QTabWidget, QTextEdit, QVBoxLayout, QWidget,
 )
-from edition import atomic_write_json
+from edition import atomic_write_json, load_json_file
 
 TTRPG_TEMPLATES = {
     "Lazy DM Session Prep": (
@@ -93,8 +92,7 @@ def load_campaign_tools(root_folder):
     fp = _tools_path(root_folder)
     if os.path.isfile(fp):
         try:
-            with open(fp, "r", encoding="utf-8") as f:
-                raw = json.load(f)
+            raw = load_json_file(fp)
             if isinstance(raw, dict):
                 for k in ("combatants", "party", "clocks", "roll_log"):
                     if isinstance(raw.get(k), list):

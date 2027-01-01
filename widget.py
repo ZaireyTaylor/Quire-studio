@@ -1,4 +1,3 @@
-import json
 import os
 import subprocess
 import sys
@@ -7,7 +6,7 @@ from PySide6.QtGui import QFont, QIcon
 from PySide6.QtWidgets import (
     QApplication, QHBoxLayout, QLabel, QProgressBar, QPushButton, QVBoxLayout, QWidget
 )
-from edition import IS_PUBLIC, PROFILE, atomic_write_json, get_config_file_path, migrate_legacy_config_file, subprocess_kwargs
+from edition import IS_PUBLIC, PROFILE, atomic_write_json, get_config_file_path, load_json_file, migrate_legacy_config_file, subprocess_kwargs
 from tracker import ProjectTracker, format_duration
 from themes import THEMES
 
@@ -98,11 +97,7 @@ class StatsWidget(QWidget):
     def _load_cfg(self):
         migrate_legacy_config_file(CFG_PATH, PROFILE["legacy_cfg_filename"])
         if os.path.exists(CFG_PATH):
-            try:
-                with open(CFG_PATH, "r", encoding="utf-8") as f:
-                    return json.load(f)
-            except Exception:
-                pass
+            return load_json_file(CFG_PATH) or {}
         return {}
 
     def _save_pos(self):

@@ -3,6 +3,7 @@
 
 Usage:
   .venv/bin/python -B scripts/release_check.py [--with-tests]
+  .venv/bin/python -B scripts/release_check.py --bundle dist/QuireStudio
 """
 
 import json
@@ -82,6 +83,36 @@ def check_public_isolation():
     if leaks:
         return False, "Leaks: " + ", ".join(leaks)
     return True, "IS_PUBLIC=True, 0 personal leaks"
+
+
+PRIVATE_MODULES = ("sardinia_map",)
+PRIVATE_FILES = ("personal_overlay.json", "quire.plasmoid")
+
+
+def check_public_bundle(bundle=os.path.join(ROOT, "dist", "QuireStudio")):
+    """Look inside a built public bundle, including the modules packed into its executables."""
+    exes = [os.path.join(bundle, n) for n in ("QuireStudio", "QuireStudioWidget")]
+    exes = [p for p in exes if os.path.isfile(p)]
+    if not exes:
+        return True, "No local public bundle built (skipped)"
+    from PyInstaller.archive.readers import CArchiveReader
+    leaks = []
+    for exe in exes:
+        arc = CArchiveReader(exe)
+        names = set(arc.toc)
+        for entry in arc.toc:
+            if entry.endswith(".pyz"):
+                names |= set(arc.open_embedded_archive(entry).toc)
+        leaks += [f"{os.path.basename(exe)}:{n}" for n in sorted(names) if n.split(".")[0] in PRIVATE_MODULES]
+    for dp, _, fns in os.walk(bundle):
+        for fn in fns:
+            if fn in PRIVATE_FILES or os.path.splitext(fn)[0] in PRIVATE_MODULES:
+                leaks.append(os.path.relpath(os.path.join(dp, fn), bundle))
+    if _read_json(os.path.join(bundle, "_internal", "edition_config.json")).get("edition") != "public":
+        leaks.append("edition_config.json is not public")
+    if leaks:
+        return False, "Private content in bundle: " + ", ".join(leaks)
+    return True, f"No private modules or files in {os.path.basename(bundle)}"
 
 
 def check_portability_qt6():
@@ -216,10 +247,15 @@ def check_cross_platform_packaging():
 
 
 def main():
+    if "--bundle" in sys.argv[1:]:
+        ok, detail = check_public_bundle(os.path.abspath(sys.argv[sys.argv.index("--bundle") + 1]))
+        print(f"Public Bundle Contents: {'PASS' if ok else 'FAIL'} {detail}")
+        return 0 if ok else 1
     with_tests = "--with-tests" in sys.argv[1:]
     checks = [
         ("Version & Changelog Sync", check_version_sync),
         ("Public Edition Isolation", check_public_isolation),
+        ("Public Bundle Contents", check_public_bundle),
         ("Git Privacy Audit", check_git_privacy),
         ("Portability & Qt 6 Audit", check_portability_qt6),
         ("Cross-Platform Packaging", check_cross_platform_packaging),
