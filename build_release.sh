@@ -248,9 +248,6 @@ APPRUN
   elif [ -f "$dist_dir/_internal/assets/quire.svg" ]; then
     cp "$dist_dir/_internal/assets/quire.svg" "$appdir/${icon_name}.svg"
   fi
-  # appimagetool wants a PNG .DirIcon and AppStream metadata named after the desktop file
-  QT_QPA_PLATFORM=offscreen "$DIR/.venv/bin/python" -B scripts/appimage_metadata.py \
-    "$appdir" "$bin_name" "$app_label" "$appdir/${icon_name}.svg"
   cat > "$appdir/${bin_name}.desktop" <<DESKTOP
 [Desktop Entry]
 Type=Application
@@ -263,6 +260,9 @@ Terminal=false
 Categories=Office;WordProcessor;
 StartupWMClass=$bin_name
 DESKTOP
+  # appimagetool wants a PNG .DirIcon and AppStream metadata matching the component ID and desktop file
+  QT_QPA_PLATFORM=offscreen "$DIR/.venv/bin/python" -B scripts/appimage_metadata.py \
+    "$appdir" "$bin_name" "$app_label" "$appdir/${icon_name}.svg"
   ARCH="$HOST_ARCH" "$tool" "$appdir" "$out_appimage"
   rm -rf "$appdir"
   chmod +x "$out_appimage"

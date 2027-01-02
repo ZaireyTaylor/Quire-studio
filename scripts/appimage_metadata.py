@@ -28,12 +28,19 @@ def write_dir_icon(appdir, svg_path, size=256):
         raise RuntimeError("Could not write .DirIcon")
 
 
+def appstream_component_id(bin_name):
+    url = PROFILE["repo_url"].rstrip("/")
+    owner = url.rsplit("/", 2)[-2].lower()
+    return f"io.github.{owner}.{bin_name}"
+
+
 def appstream_xml(bin_name, app_label, version, build_date):
     url = PROFILE["repo_url"].rstrip("/")
     owner = url.rsplit("/", 2)[-2].lower()
+    cid = appstream_component_id(bin_name)
     return f"""<?xml version="1.0" encoding="UTF-8"?>
 <component type="desktop-application">
-  <id>io.github.{owner}.{escape(bin_name)}</id>
+  <id>{escape(cid)}</id>
   <name>{escape(app_label)}</name>
   <summary>Offline Markdown writing studio</summary>
   <metadata_license>CC0-1.0</metadata_license>
@@ -60,6 +67,7 @@ def appstream_xml(bin_name, app_label, version, build_date):
 
 
 def main():
+    import shutil
     appdir, bin_name, app_label, svg_path = sys.argv[1:5]
     with open(os.path.join(ROOT, "build_info.json"), encoding="utf-8") as f:
         info = json.load(f)
@@ -67,8 +75,14 @@ def main():
     write_dir_icon(appdir, svg_path)
     meta_dir = os.path.join(appdir, "usr", "share", "metainfo")
     os.makedirs(meta_dir, exist_ok=True)
-    with open(os.path.join(meta_dir, f"{bin_name}.appdata.xml"), "w", encoding="utf-8") as f:
+    cid = appstream_component_id(bin_name)
+    with open(os.path.join(meta_dir, f"{cid}.appdata.xml"), "w", encoding="utf-8") as f:
         f.write(appstream_xml(bin_name, app_label, info["version"], build_date))
+    top_desktop = os.path.join(appdir, f"{bin_name}.desktop")
+    if os.path.isfile(top_desktop):
+        apps_dir = os.path.join(appdir, "usr", "share", "applications")
+        os.makedirs(apps_dir, exist_ok=True)
+        shutil.copy2(top_desktop, os.path.join(apps_dir, f"{bin_name}.desktop"))
 
 
 if __name__ == "__main__":
