@@ -1,6 +1,6 @@
 import os
 
-from dialogs import CompanionPanelsWindow
+from dialogs import CompanionPanelsWindow, PANEL_LAYOUT_PRESETS
 from edition import IS_PUBLIC
 from editor_helpers import TIMELINE_MODES
 from modes import get_mode_cfg
@@ -397,18 +397,28 @@ class PanelLayoutMixin:
 
         # Editor Format Bar
         if cw > 0:
-            med_c = cw < 720
-            narrow_c = cw < 520
-            self.split_btn.setVisible(not med_c)
-            self.styles_cfg_btn.setVisible(not med_c)
-            for ib in self.inline_btns[2:]:
-                ib.setVisible(not med_c)
+            very_narrow_c = cw < 460
+            narrow_c = cw < 500
+            fmt_cfg = getattr(self, "format_bar_items", {})
+            self.styles_cfg_btn.setVisible(not very_narrow_c and bool(fmt_cfg.get("styles_btn", True)) and not getattr(self, "_read_mode", False))
+            for idx, ib in enumerate(self.inline_btns):
+                if idx < 3:
+                    ib.setVisible((not getattr(self, "_read_mode", False)) and bool(fmt_cfg.get("inline_basic", True)))
+                else:
+                    ib.setVisible((not narrow_c) and (not getattr(self, "_read_mode", False)) and bool(fmt_cfg.get("inline_blocks", True)))
+            show_al = (not narrow_c) and (not getattr(self, "_read_mode", False)) and bool(fmt_cfg.get("alignment", False))
             for ab in self.align_btns.values():
-                ab.setVisible(not narrow_c)
-            self.fmt_sep1.setVisible(not narrow_c)
+                ab.setVisible(show_al)
+            show_hd = (not getattr(self, "_read_mode", False)) and bool(fmt_cfg.get("headings", True))
+            show_ib = (not getattr(self, "_read_mode", False)) and bool(fmt_cfg.get("inline_basic", True))
+            show_bl = (not narrow_c) and (not getattr(self, "_read_mode", False)) and bool(fmt_cfg.get("inline_blocks", True))
+            self.fmt_sep1.setVisible(show_hd and (show_al or show_ib or show_bl))
+            self.fmt_sep2.setVisible(show_al and (show_ib or show_bl))
+            if hasattr(self, "split_btn"):
+                self.split_btn.setVisible(bool(fmt_cfg.get("split_btn", True)))
             if hasattr(self, "outline_btn"):
                 self.outline_btn.setVisible(
-                    cw >= 480
+                    cw >= 460
                     and self.tracker is not None
                     and not (getattr(self, "_read_mode", False) and self.app_mode == "wiki")
                 )
@@ -425,16 +435,34 @@ class PanelLayoutMixin:
 
         # Bottom Status Bar
         if ww > 0:
-            self.pause_btn.setVisible(ww >= 780)
-            self.backup_btn.setVisible(ww >= 660)
-            self.sprint_btn.setVisible(ww >= 540)
+            self.sprint_btn.setVisible(ww >= 480)
             if hasattr(self, "save_dot_lbl"):
-                self.save_dot_lbl.setVisible(ww >= 700)
+                self.save_dot_lbl.setVisible(ww >= 520)
             if hasattr(self, "daily_goal_bar") and ww < 900:
                 self.daily_goal_bar.setVisible(False)
 
         if self._timeline_widget is not None:
             self._timeline_widget.update_responsive_layout()
+
+    def apply_panel_layout_preset(self, preset_key):
+        match = next(((lbl, lay) for k, lbl, lay in PANEL_LAYOUT_PRESETS if k == preset_key), None)
+        if not match:
+            return
+        label, layout_dict = match
+        self.panel_layout = dict(layout_dict)
+        if preset_key == "companion":
+            self._show_left_pane = True
+            self._show_notes_pane = True
+            self._show_timeline_dock = True
+        elif preset_key == "wide":
+            self._show_left_pane = True
+            self._show_notes_pane = True
+        else:
+            self._show_left_pane = True
+            self._show_notes_pane = True
+        self._apply_panel_layout(save=True)
+        self._apply_initial_splitter_sizes(use_saved=False)
+        self.show_toast(f"Layout: {label}")
 
     def set_panel_location(self, panel, location):
         valid = {

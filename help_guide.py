@@ -53,7 +53,7 @@ Open or create a project folder, pick a mode from the top tab bar (or **Project 
 - **Shift + F11**: Fullscreen window (remembered on restart)
 - **Ctrl + = / Ctrl + - / Ctrl + 0**: Zoom in / out / reset
 - **Ctrl + R**: Reload files, notes, dictionary, theme, and timeline
-- **Ctrl + ,**: Preferences (including enabled modes and format bar)
+- **Ctrl + ,**: Preferences (theme, reading width, layout presets, format bar, writing options)
 
 ## Switching Modes
 Use the **Workspace Tab Bar** (`+` button) to keep more than one project or mode open. You can also change the current tab's mode from **Project > Switch Mode** and hide modes you don't use in **Preferences > Writing & Panels > Enabled Modes**.
@@ -108,27 +108,28 @@ Add `#tags` anywhere in drafts or notes (like `#subplot-a` or `#revise`). Check 
         editor_md = f"""# Editor, Panels & Tools
 
 ## Formatting & Images
-Use the format bar to switch between **Title (`H1`)**, **Subtitle (`H2`)**, **Heading 3 (`H3`)**, and **Body**, align text, insert scene breaks, tables, or footnotes (`[^1]`). Inline formatting (`**bold**`, `*italic*`, `~~strike~~`, `` `code` ``) renders live as you type.
+Use the compact switcher bar above the page to move between **Read**, **Corkboard**, **Continuous**, and **Split** views, or toggle **Chapters**, **Notes**, and **Timeline**. The format bar right below it holds headings (**Title**, **Subtitle**, **H3**, **Main Text**), inline styles (`**bold**`, `*italic*`, `~~strike~~`), lists, and scene breaks.
 
-- On smaller screens, scroll the format bar sideways with your mouse wheel. You can hide buttons you don't use or turn on hover-to-reveal in **Preferences > Format Bar**.
+- The four text alignment buttons are hidden by default to keep the toolbar calm. Turn them back on in **Preferences > Format Bar**, where you can also hide any other button or switch on hover-to-reveal.
+- On smaller screens, scroll the format bar sideways with your mouse wheel.
 - **Auto-Continuing Lists:** Hitting `Enter` on `- `, `* `, `+ `, `- [ ] `, or `1. ` starts the next item. Hit `Enter` on an empty item to stop, or `Shift + Enter` for a plain newline.
-- Paste screenshots or drag local image files into the editor to save them in `images/` and show a preview underneath the Markdown line. Toggle previews in **View > Show Inline Images**.
+- Paste screenshots or drag local image files into the editor to save them in `images/` and show a preview underneath the Markdown line. Toggle previews in **Preferences > Appearance** or the Command Palette.
 - Click `Aa Styles` to pick fonts, sizes, presets, line spacing (`1.0–2.0`), reading width, and paragraph gap vs first-line indent.
 
 ## Views & Comfort
 - Click the stage badge in the top banner to change a file's stage.
 - **Continuous Multi-File View** stacks all files in a folder so you can edit them in one scroll, with `Ctrl + F` search and inline images.
-- **Corkboard** (`View > Corkboard`) shows index-card synopses with stage filters and left/right reordering.
+- **Corkboard** shows index-card synopses with stage filters and left/right reordering.
 - **Reading / Preview Mode (`Ctrl + Shift + V`)** switches to a rendered reader. In Wiki mode it becomes **Browse Wiki**, and in Campaign mode it becomes Play Mode with clickable dice links.
 - **Ctrl + Shift + H** searches the whole project and `.notes/world/` with line snippets.
 - **Write > Read Aloud (TTS)** reads the current file using your OS speech engine.
-- Focus Mode (`F11`), Fullscreen (`Shift + F11`), **Typewriter** scrolling, paragraph dimming, smart punctuation, and zoom (`Ctrl + = / - / 0`) are all in **View**.
-- The bottom bar shows word counts, live selection counts when text is highlighted, the daily goal bar, and a saved/unsaved dot.{spotify_note}
+- **Typewriter** scrolling, paragraph dimming, calm focus bar, delayed spellcheck, smart punctuation, and focus presets live in **Preferences** and the **Command Palette (`Ctrl + P`)**.
+- The bottom bar stays quiet: it shows today's words (plus your word-cap meter in academic modes), save status, and the sprint button. Hover or click today's words for detailed stats, **Backup Now**, and **Pause Timer**.{spotify_note}
 
 ## Panels & Tabs
 - Sidebars, Notes, and the Timeline dock all have collapse arrows.
-- **View > Panel Positions** lets you move panels between left, right, bottom, pop-out, or a **Companion Window** on a second screen (side-by-side or tabbed).
-- Close Notes tabs you don't use and bring them back with `+ Tabs` or **Restore All Notes Tabs**.
+- **Preferences > Writing & Panels** offers panel layout presets (**Classic**, **Swapped**, **Wide Editor**, and **Dual Screen**). Existing custom layouts stay intact, and individual panel commands remain in the Command Palette (`Ctrl + P`).
+- Close Notes tabs you don't use and bring them back with `+ Tabs` or **View > Restore All Notes Tabs**. Only the active tab shows a close button so other tab names stay readable.
 - **Split View (`Ctrl + \\\\`)** opens a second file or zoomable image map beside the editor.
 
 ## Folders, Imports & Files
@@ -150,7 +151,7 @@ Shown in Novel, Campaign, Screenplay, Short Story, and Narrative modes. Double-c
 - Set daily/weekly targets, writing days per week, and streak minimums in **Ctrl + G**. View your 12-week heatmap across all projects in **Ctrl + H**.
 - **Goals > Chapter Length Balance...** plots a clickable bar chart of short and long sections.
 - Export (**Ctrl + E**) to `.pdf` (A5 paperback or A4 academic), `.docx`, `.odt`, `.epub` (with optional cover image), or `.md`. Custom reference templates, Print Preview, Print, and **Write > Copy as Clean HTML** are available too.
-- Switch themes under **View > Theme**: Catppuccin Mocha, Classic Paper, Warm Sepia, Nordic Slate, or Solarized Light.
+- Switch themes in **Preferences > Appearance** (or from the Command Palette): Catppuccin Mocha, Classic Paper, Warm Sepia, Nordic Slate, or Solarized Light.
 - **Help > What's Changed...** shows release notes offline. Update checks run against GitHub Releases (turn off in Preferences if you prefer).
 """
 

@@ -671,7 +671,29 @@ FORMAT_BAR_ITEMS = (
 )
 
 
-DEFAULT_FORMAT_BAR_ITEMS = {k: True for k, _lbl in FORMAT_BAR_ITEMS}
+PANEL_LAYOUT_PRESETS = (
+    ("classic", "Classic (Chapters Left, Notes Right)", {"chapters": "left", "notes": "right", "timeline": "bottom"}),
+    ("swapped", "Swapped (Notes Left, Chapters Right)", {"chapters": "right", "notes": "left", "timeline": "bottom"}),
+    ("wide", "Wide Editor (Chapters Left, Notes Bottom)", {"chapters": "left", "notes": "bottom", "timeline": "bottom"}),
+    ("companion", "Dual Screen (Panels in Companion Window)", {"chapters": "companion", "notes": "companion", "timeline": "companion"}),
+)
+
+
+def match_panel_layout_preset(panel_layout):
+    if not isinstance(panel_layout, dict):
+        return "classic"
+    cur = (
+        panel_layout.get("chapters", "left"),
+        panel_layout.get("notes", "right"),
+        panel_layout.get("timeline", "bottom"),
+    )
+    for key, _label, layout in PANEL_LAYOUT_PRESETS:
+        if (layout["chapters"], layout["notes"], layout["timeline"]) == cur:
+            return key
+    return "custom"
+
+
+DEFAULT_FORMAT_BAR_ITEMS = {k: (k != "alignment") for k, _lbl in FORMAT_BAR_ITEMS}
 
 
 MINIMAL_FORMAT_BAR_ITEMS = {
@@ -690,7 +712,7 @@ class PreferencesDialog(QDialog):
     def __init__(self, parent):
         super().__init__(parent)
         self.setWindowTitle(f"Preferences — {PROFILE['app_name']}")
-        self.resize(580, 480)
+        self.resize(640, 540)
         self._win = parent
 
         lay = QVBoxLayout(self)
@@ -712,60 +734,102 @@ class PreferencesDialog(QDialog):
             self.para_cb.setCurrentIndex(p_idx)
         af.addRow("Book Paragraph Style:", self.para_cb)
 
+        width_row = QHBoxLayout()
+        width_row.setContentsMargins(0, 0, 0, 0)
+        width_row.setSpacing(4)
         self.width_sp = QSpinBox()
         self.width_sp.setRange(450, 1800)
         self.width_sp.setSuffix(" px")
         self.width_sp.setValue(int(parent.editor_max_width))
-        af.addRow("Max Editor Page Width:", self.width_sp)
+        width_row.addWidget(self.width_sp)
+        for w_lbl, w_px in (("Narrow", 640), ("Standard", 760), ("Wide", 920), ("Full", 1120)):
+            wb = QPushButton(w_lbl)
+            wb.setStyleSheet("padding: 3px 8px; font-size: 11px;")
+            wb.clicked.connect(lambda checked=False, px=w_px: self.width_sp.setValue(px))
+            width_row.addWidget(wb)
+        af.addRow("Reading Width:", width_row)
 
         fonts_btn = QPushButton("Customize Fonts && Heading Sizes...")
         fonts_btn.clicked.connect(parent.configure_typography)
         af.addRow("Typography:", fonts_btn)
+
+        self.chk_inline_images = QCheckBox("Show inline image previews in the editor")
+        self.chk_inline_images.setChecked(bool(getattr(parent, "show_inline_images", True)))
+        af.addRow("", self.chk_inline_images)
         tabs.addTab(app_tab, "Appearance")
 
         # Tab 2: Writing & Panels
+        wp_scroll = QScrollArea()
+        wp_scroll.setWidgetResizable(True)
+        wp_scroll.setFrameShape(QFrame.NoFrame)
+        wp_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         wp_tab = QWidget()
-        wf = QFormLayout(wp_tab)
+        wf = QVBoxLayout(wp_tab)
+        wf.setContentsMargins(8, 8, 12, 8)
+        wf.setSpacing(6)
         self.chk_spell = QCheckBox("Live Spellcheck (NZ English)")
-        self.chk_spell.setChecked(parent.toggle_spell_act.isChecked())
+        self.chk_spell.setChecked(bool(getattr(parent, "spellcheck_enabled", True)))
+        self.chk_delayed_spell = QCheckBox("Delay Spellcheck While Typing")
+        self.chk_delayed_spell.setToolTip("Only underline words after you pause or leave the paragraph")
+        self.chk_delayed_spell.setChecked(bool(getattr(parent, "delayed_spellcheck", False)))
         self.chk_smart = QCheckBox("Smart Punctuation (—, …, “ ”)")
         self.chk_smart.setChecked(parent.smart_punctuation)
         self.chk_minor_auto = QCheckBox("Auto-Fix Apostrophes && Capitalisation")
-        self.chk_minor_auto.setToolTip("Automatically fixes contraction apostrophes (dont → don't) and capitalisation (i → I)")
+        self.chk_minor_auto.setToolTip("Automatically fixes contraction apostrophes (dont to don't) and capitalisation (i to I)")
         self.chk_minor_auto.setChecked(parent.auto_minor_correct)
         self.chk_auto_updates = QCheckBox("Check for Updates on Launch")
         self.chk_auto_updates.setToolTip("Checks GitHub Releases in the background when starting the app")
         self.chk_auto_updates.setChecked(parent.auto_check_updates)
-        self.chk_typewriter = QCheckBox("Typewriter Scrolling")
-        self.chk_typewriter.setToolTip("Keep the active line centered while typing")
-        self.chk_typewriter.setChecked(parent.typewriter_mode)
-        wf.addRow("", self.chk_spell)
-        wf.addRow("", self.chk_smart)
-        wf.addRow("", self.chk_minor_auto)
-        wf.addRow("", self.chk_auto_updates)
-        wf.addRow("", self.chk_typewriter)
+        wf.addWidget(self.chk_spell)
+        wf.addWidget(self.chk_delayed_spell)
+        wf.addWidget(self.chk_smart)
+        wf.addWidget(self.chk_minor_auto)
+        wf.addWidget(self.chk_auto_updates)
 
-        self.ch_pos_cb = QComboBox()
-        self.ch_pos_cb.addItem("Left", "left")
-        self.ch_pos_cb.addItem("Right", "right")
-        self.ch_pos_cb.addItem("Companion Window (2nd Screen)", "companion")
-        self.ch_pos_cb.setCurrentIndex(max(0, self.ch_pos_cb.findData(parent.panel_layout["chapters"])))
-        wf.addRow("Chapters Sidebar:", self.ch_pos_cb)
+        focus_grp = QGroupBox("Focus && Comfort")
+        fg_lay = QVBoxLayout(focus_grp)
+        fg_lay.setSpacing(4)
+        self.chk_typewriter = QCheckBox("Typewriter Scrolling (keep active line centred)")
+        self.chk_typewriter.setChecked(bool(getattr(parent, "typewriter_mode", False)))
+        self.chk_dim_para = QCheckBox("Dim Inactive Paragraphs")
+        self.chk_dim_para.setChecked(bool(getattr(parent, "dim_paragraphs", False)))
+        self.chk_calm_bar = QCheckBox("Calm Focus Bar (hide word numbers in Focus Mode)")
+        self.chk_calm_bar.setChecked(bool(getattr(parent, "calm_focus_bar", False)))
+        self.chk_prompt_crumb = QCheckBox("Prompt Next Step on Switch / Close")
+        self.chk_prompt_crumb.setChecked(bool(getattr(parent, "prompt_breadcrumb_on_close", False)))
+        fg_lay.addWidget(self.chk_typewriter)
+        fg_lay.addWidget(self.chk_dim_para)
+        fg_lay.addWidget(self.chk_calm_bar)
+        fg_lay.addWidget(self.chk_prompt_crumb)
+        fp_row = QHBoxLayout()
+        fp_row.addWidget(QLabel("Focus Preset:"))
+        self.focus_preset_cb = QComboBox()
+        for p in getattr(parent, "focus_presets", []):
+            self.focus_preset_cb.addItem(p["name"], p["name"])
+        active_fp = getattr(parent, "active_focus_preset", "")
+        fp_idx = self.focus_preset_cb.findData(active_fp)
+        if fp_idx != -1:
+            self.focus_preset_cb.setCurrentIndex(fp_idx)
+        fp_row.addWidget(self.focus_preset_cb, 1)
+        fp_cfg_btn = QPushButton("Configure...")
+        fp_cfg_btn.clicked.connect(parent.open_focus_presets_dialog)
+        fp_row.addWidget(fp_cfg_btn)
+        fg_lay.addLayout(fp_row)
+        wf.addWidget(focus_grp)
 
-        self.nt_pos_cb = QComboBox()
-        self.nt_pos_cb.addItem("Left", "left")
-        self.nt_pos_cb.addItem("Right", "right")
-        self.nt_pos_cb.addItem("Bottom", "bottom")
-        self.nt_pos_cb.addItem("Companion Window (2nd Screen)", "companion")
-        self.nt_pos_cb.setCurrentIndex(max(0, self.nt_pos_cb.findData(parent.panel_layout["notes"])))
-        wf.addRow("Notes && Worldbuilding:", self.nt_pos_cb)
-
-        self.tl_pos_cb = QComboBox()
-        self.tl_pos_cb.addItem("Dock at Bottom", "bottom")
-        self.tl_pos_cb.addItem("Pop-out Window", "popout")
-        self.tl_pos_cb.addItem("Companion Window (2nd Screen)", "companion")
-        self.tl_pos_cb.setCurrentIndex(max(0, self.tl_pos_cb.findData(parent.panel_layout["timeline"])))
-        wf.addRow("Story Timeline:", self.tl_pos_cb)
+        lp_row = QHBoxLayout()
+        lp_row.addWidget(QLabel("Panel Layout:"))
+        self.layout_preset_cb = QComboBox()
+        for key, label, _layout in PANEL_LAYOUT_PRESETS:
+            self.layout_preset_cb.addItem(label, key)
+        cur_preset = match_panel_layout_preset(parent.panel_layout)
+        if cur_preset == "custom":
+            self.layout_preset_cb.addItem("Custom (Keep Saved Positions)", "custom")
+        lp_idx = self.layout_preset_cb.findData(cur_preset)
+        if lp_idx != -1:
+            self.layout_preset_cb.setCurrentIndex(lp_idx)
+        lp_row.addWidget(self.layout_preset_cb, 1)
+        wf.addLayout(lp_row)
 
         modes_grp = QGroupBox("Enabled Modes")
         mg_outer = QVBoxLayout(modes_grp)
@@ -787,11 +851,13 @@ class PreferencesDialog(QDialog):
         for idx, m_id in enumerate(EXTRA_MODES):
             chk = QCheckBox(MODES[m_id]["menu_label"].replace(" Mode", ""))
             chk.setChecked(m_id in cur_enabled)
-            extra_grid.addWidget(chk, idx // 3, idx % 3)
+            extra_grid.addWidget(chk, idx // 2, idx % 2)
             self._mode_chks[m_id] = chk
         mg_outer.addLayout(extra_grid)
-        wf.addRow("", modes_grp)
-        tabs.addTab(wp_tab, "Writing && Panels")
+        wf.addWidget(modes_grp)
+        wf.addStretch(1)
+        wp_scroll.setWidget(wp_tab)
+        tabs.addTab(wp_scroll, "Writing && Panels")
 
         # Tab 2b: Format Bar
         fb_tab = QWidget()
@@ -949,22 +1015,29 @@ class PreferencesDialog(QDialog):
             ed.setKeySequence(QKeySequence(DEFAULT_SHORTCUTS[key]))
 
     def get_values(self):
+        preset_key = self.layout_preset_cb.currentData() or "custom"
+        if preset_key == "custom":
+            layout_val = dict(self._win.panel_layout)
+        else:
+            layout_val = dict(next(l for k, _lbl, l in PANEL_LAYOUT_PRESETS if k == preset_key))
         return {
             "theme": self.theme_cb.currentText(),
             "book_paragraph_style": self.para_cb.currentData() or "gap",
             "editor_max_width": int(self.width_sp.value()),
+            "show_inline_images": self.chk_inline_images.isChecked(),
             "spellcheck": self.chk_spell.isChecked(),
+            "delayed_spellcheck": self.chk_delayed_spell.isChecked(),
             "smart_punctuation": self.chk_smart.isChecked(),
             "auto_minor_correct": self.chk_minor_auto.isChecked(),
             "auto_check_updates": self.chk_auto_updates.isChecked(),
             "format_bar_minimized": self.chk_fmt_min.isChecked(),
             "format_bar_items": {k: c.isChecked() for k, c in self._fmt_item_chks.items()},
             "typewriter_mode": self.chk_typewriter.isChecked(),
-            "panel_layout": {
-                "chapters": self.ch_pos_cb.currentData() or "left",
-                "notes": self.nt_pos_cb.currentData() or "right",
-                "timeline": self.tl_pos_cb.currentData() or "bottom",
-            },
+            "dim_paragraphs": self.chk_dim_para.isChecked(),
+            "calm_focus_bar": self.chk_calm_bar.isChecked(),
+            "prompt_breadcrumb_on_close": self.chk_prompt_crumb.isChecked(),
+            "active_focus_preset": self.focus_preset_cb.currentData() or getattr(self._win, "active_focus_preset", ""),
+            "panel_layout": layout_val,
             "enabled_modes": [m for m in MODE_ORDER if self._mode_chks[m].isChecked()] or list(MODE_ORDER),
             "autosave_idle_seconds": float(self.idle_save_sp.value()),
             "autosave_interval_seconds": float(self.periodic_sp.value()),

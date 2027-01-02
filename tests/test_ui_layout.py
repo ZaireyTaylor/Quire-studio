@@ -572,16 +572,100 @@ class TestUILayout(QuireWindowTestCase):
         vis_write = [a for a in write_menu.actions() if a.isVisible() and not a.isSeparator()]
         self.assertLessEqual(len(vis_write), 12)
 
-        # View menu organizes Editor Display, Panels & Layout, and checkable Theme items
+        # View menu stays calm and streamlined; settings live in Preferences and Command Palette
         view_subs = _submenu_titles(view_menu)
-        for expected in ("Editor Display", "Panels && Layout", "Theme"):
-            self.assertIn(expected, view_subs)
-        self.assertTrue(all(a.isCheckable() for a in win._theme_actions.values()))
-        target_theme = next(n for n in win._theme_actions if n != win.current_theme)
-        win.apply_theme(target_theme, save_pref=False)
-        for name, act in win._theme_actions.items():
-            self.assertEqual(act.isChecked(), name == target_theme)
+        self.assertEqual(view_subs, [], f"Expected flat View menu, got submenus: {view_subs}")
+        vis_view = [a for a in view_menu.actions() if a.isVisible() and not a.isSeparator()]
+        self.assertLessEqual(len(vis_view), 16, f"View menu too long: {len(vis_view)}")
         win.close()
+
+    def test_phase2_simplified_window_and_presets(self):
+        import dialogs
+        import panel_layout as _pl  # noqa: F401
+
+        with tempfile.TemporaryDirectory() as td:
+            with open(os.path.join(td, "ch1.md"), "w", encoding="utf-8") as f:
+                f.write("# Chapter 1\n" + " ".join(["word"] * 120) + "\n")
+            win = quire_main.QuireWindow(td)
+            try:
+                win._open_chapter_rel("ch1.md")
+
+                # 1. Alignment buttons hidden by default on fresh config
+                self.assertFalse(win.format_bar_items["alignment"])
+                self.assertTrue(all(b.isHidden() for b in win.align_btns.values()))
+
+                # 2. At 1366x768 and 1000x650, all view switcher buttons are visible and format bar has no sideways scroll
+                for w, h in ((1366, 768), (1000, 650)):
+                    win.resize(w, h)
+                    win.show()
+                    for _ in range(4):
+                        _APP.processEvents()
+                    win._apply_initial_splitter_sizes(use_saved=False)
+                    for _ in range(4):
+                        _APP.processEvents()
+                    for name in ("read_mode_btn", "corkboard_btn", "continuous_btn", "split_btn", "left_pane_btn", "notes_pane_btn", "timeline_pane_btn"):
+                        btn = getattr(win, name)
+                        self.assertFalse(btn.isHidden(), f"{name} hidden at {w}x{h}")
+                        self.assertLessEqual(
+                            btn.geometry().right(),
+                            win.view_bar.width(),
+                            f"{name} clipped at {w}x{h}: {btn.geometry().right()} > {win.view_bar.width()}",
+                        )
+                    self.assertEqual(
+                        win.format_bar.horizontalScrollBar().maximum(),
+                        0,
+                        f"format_bar overflows horizontally at {w}x{h}",
+                    )
+
+                # 3. Bottom bar shows today's words, save dot and sprint button; no permanent backup/pause buttons
+                self.assertFalse(hasattr(win, "backup_btn"))
+                self.assertFalse(hasattr(win, "pause_btn"))
+                self.assertIn("Today:", win.stats_label.text())
+                self.assertTrue(any("Backup" in s or "Project total:" in s for s in win._full_stats_lines))
+                self.assertIn("Click for more stats", win.stats_label.toolTip())
+                self.assertFalse(win.save_dot_lbl.isHidden())
+                self.assertFalse(win.sprint_btn.isHidden())
+
+                # Academic modes keep the word-cap meter visible
+                win.switch_mode("uni")
+                win.open_project(td)
+                win.tracker.set_word_cap("ch1.md", 150)
+                win._open_chapter_rel("ch1.md")
+                win.refresh_bottom_bar()
+                self.assertIn("150w", win.stats_label.text())
+                win.switch_mode("research")
+                win.open_project(td)
+                win._open_chapter_rel("ch1.md")
+                win.refresh_bottom_bar()
+                self.assertIn("150w", win.stats_label.text())
+                win.switch_mode("book")
+                win.open_project(td)
+
+                # 4. Panel layout presets apply and custom saved layout survives Preferences untouched
+                win.apply_panel_layout_preset("wide")
+                self.assertEqual(win.panel_layout["notes"], "bottom")
+                win.apply_panel_layout_preset("classic")
+                self.assertEqual(win.panel_layout, {"chapters": "left", "notes": "right", "timeline": "bottom"})
+
+                custom_layout = {"chapters": "left", "notes": "right", "timeline": "popout"}
+                win.panel_layout = dict(custom_layout)
+                pref = dialogs.PreferencesDialog(win)
+                try:
+                    self.assertEqual(pref.layout_preset_cb.currentData(), "custom")
+                    vals = pref.get_values()
+                    self.assertEqual(vals["panel_layout"], custom_layout)
+                finally:
+                    pref.close()
+            finally:
+                win.close()
+
+        # Pre-saved alignment=True preference is preserved on startup
+        quire_main.save_cfg({"format_bar_items": {"alignment": True}})
+        win_al = quire_main.QuireWindow()
+        try:
+            self.assertTrue(win_al.format_bar_items["alignment"])
+        finally:
+            win_al.close()
 
     def test_phase1_shortcuts_notes_tabs_and_theme_controls(self):
         import re

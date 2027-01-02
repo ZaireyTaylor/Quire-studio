@@ -312,7 +312,7 @@ def build_stylesheet(t):
         QComboBox::down-arrow {{ image: url("{arrow_url}"); width: 10px; height: 10px; }}
         QComboBox QAbstractItemView {{ background-color: {t["bg_panel"]}; color: {t["text"]}; border: 1px solid {t["border"]}; selection-background-color: {t["btn_hover"]}; }}
         QTabWidget::pane {{ border: 1px solid {t["border"]}; border-radius: 4px; top: -1px; }}
-        QTabBar::tab {{ background-color: {t["bg_bar"]}; color: {t["muted"]}; padding: 5px 10px; border: 1px solid transparent; border-bottom: 2px solid transparent; border-top-left-radius: 4px; border-top-right-radius: 4px; margin-right: 1px; }}
+        QTabBar::tab {{ background-color: {t["bg_bar"]}; color: {t["muted"]}; padding: 4px 7px; border: 1px solid transparent; border-bottom: 2px solid transparent; border-top-left-radius: 4px; border-top-right-radius: 4px; margin-right: 1px; }}
         QTabBar::tab:hover {{ color: {t["text"]}; background-color: {t["btn"]}; }}
         QTabBar::tab:selected {{ color: {t["accent"]}; background-color: {t["bg_panel"]}; border-bottom: 2px solid {t["accent"]}; font-weight: bold; }}
         QCheckBox::indicator {{ width: 14px; height: 14px; border: 1px solid {t["border"]}; border-radius: 3px; background-color: {t["bg_panel"]}; }}

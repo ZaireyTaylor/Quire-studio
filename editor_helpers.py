@@ -299,9 +299,9 @@ class EditorActionsMixin:
         cur_style, cur_align, _inner, _pre, _suf = parse_block(self.editor.textCursor().block().text())
         for key, btn in self.style_btns.items():
             if key == cur_style:
-                btn.setStyleSheet(f"QPushButton {{ background: {t['accent']}; color: {t['bg_bar']}; padding: 3px 10px; border-radius: 4px; font-weight: bold; }}")
+                btn.setStyleSheet(f"QPushButton {{ background: {t['accent']}; color: {t['bg_bar']}; padding: 2px 8px; border-radius: 4px; font-weight: bold; }}")
             else:
-                btn.setStyleSheet(f"QPushButton {{ background: transparent; color: {t['text']}; padding: 3px 10px; border-radius: 4px; font-weight: normal; }} QPushButton:hover {{ background: {t['btn_hover']}; }}")
+                btn.setStyleSheet(f"QPushButton {{ background: transparent; color: {t['text']}; padding: 2px 8px; border-radius: 4px; font-weight: normal; }} QPushButton:hover {{ background: {t['btn_hover']}; }}")
         for key, btn in self.align_btns.items():
             active = (key == cur_align)
             btn.setIcon(_make_align_icon(key, t["bg_bar"] if active else t["text"]))
@@ -726,7 +726,7 @@ class EditorActionsMixin:
         in_read = bool(getattr(self, "_read_mode", False))
         show_ch = bool(cfg.get("chapters_btn", True))
         show_hd = (not in_read) and bool(cfg.get("headings", True))
-        show_al = (not in_read) and bool(cfg.get("alignment", True))
+        show_al = (not in_read) and bool(cfg.get("alignment", False))
         show_ib = (not in_read) and bool(cfg.get("inline_basic", True))
         show_bl = (not in_read) and bool(cfg.get("inline_blocks", True))
         if hasattr(self, "left_pane_btn"):
@@ -741,7 +741,7 @@ class EditorActionsMixin:
             for idx, btn in enumerate(self.inline_btns):
                 btn.setVisible(show_ib if idx < 3 else show_bl)
         if hasattr(self, "fmt_sep0"):
-            self.fmt_sep0.setVisible(show_ch and (show_hd or show_al or show_ib or show_bl))
+            self.fmt_sep0.setVisible(show_hd or show_al or show_ib or show_bl)
         if hasattr(self, "fmt_sep1"):
             self.fmt_sep1.setVisible(show_hd and (show_al or show_ib or show_bl))
         if hasattr(self, "fmt_sep2"):

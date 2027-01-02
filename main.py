@@ -66,7 +66,8 @@ from dialogs import (
     APAHelperDialog, CommandPaletteDialog, CompanionPanelsWindow,
     DEFAULT_FORMAT_BAR_ITEMS, DEFAULT_SHORTCUTS, ExportDialog,
     FORMAT_BAR_ITEMS, FirstRunModesDialog, GoalsDialog, MINIMAL_FORMAT_BAR_ITEMS,
-    PreferencesDialog, SHORTCUT_LABELS, ShortcutsDialog, TextStylesDialog,
+    PANEL_LAYOUT_PRESETS, PreferencesDialog, SHORTCUT_LABELS, ShortcutsDialog,
+    TextStylesDialog,
     _QT_ALIGNS, _asset_path, _load_app_icon, _load_build_info,
     _make_align_icon, _qt_amp,
 )
@@ -153,7 +154,8 @@ class _ExpandingActiveTabBar(QTabBar):
         if self._in_size_hint or index < 0:
             return sz
         cnt = self.count()
-        bar_w = self.width()
+        parent = self.parentWidget()
+        bar_w = parent.width() if parent is not None and parent.width() > 0 else self.width()
         cur_idx = self.currentIndex()
         if cnt <= 1 or bar_w <= 0 or cur_idx < 0:
             return sz
@@ -162,14 +164,14 @@ class _ExpandingActiveTabBar(QTabBar):
             nat_widths = [super().tabSizeHint(i).width() for i in range(cnt)]
         finally:
             self._in_size_hint = False
-        if sum(nat_widths) <= bar_w:
+        if sum(nat_widths) <= bar_w - 4:
             return sz
         min_inactive = 56
-        max_active = max(84, bar_w - min_inactive * (cnt - 1) - 6)
+        max_active = max(84, bar_w - min_inactive * (cnt - 1) - 8)
         cur_w = min(nat_widths[cur_idx], max_active)
         if index == cur_idx:
             return QSize(cur_w, sz.height())
-        avail = max(52, (bar_w - cur_w - 6) // max(1, cnt - 1))
+        avail = max(52, (bar_w - cur_w - 8) // max(1, cnt - 1))
         return QSize(min(sz.width(), avail), sz.height())
 
 
@@ -296,6 +298,8 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
         self.tracker = None
         self.current_rel_path = None
         self.current_full_path = None
+        self.spellcheck_enabled = True
+        self._full_stats_lines = []
         self._loading = False
         self.is_dirty = False
         self.last_saved_str = ""
@@ -573,16 +577,6 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
         self.act_spell_walk = proof_sub.addAction("Spellcheck Walkthrough...", self.open_spellcheck_walkthrough, QKeySequence(sc["spellcheck_walkthrough"]))
         self.act_grammar = proof_sub.addAction("Check Prose, Tense && Craft...", self.run_grammar_check, QKeySequence(sc["grammar_check"]))
         self.act_antigravity = proof_sub.addAction("AI Deep Review...", self.open_antigravity_review, QKeySequence(sc["antigravity_review"]))
-        proof_sub.addSeparator()
-        self.toggle_spell_act = QAction("Live Spellcheck Underlines", self, checkable=True, checked=True)
-        self.toggle_spell_act.triggered.connect(self.toggle_spellcheck)
-        proof_sub.addAction(self.toggle_spell_act)
-        self.smart_punct_act = QAction("Smart Punctuation (—, …, “ ”)", self, checkable=True, checked=self.smart_punctuation)
-        self.smart_punct_act.triggered.connect(self.toggle_smart_punctuation)
-        proof_sub.addAction(self.smart_punct_act)
-        self.auto_minor_correct_act = QAction("Auto-Fix Apostrophes && Capitalisation", self, checkable=True, checked=self.auto_minor_correct)
-        self.auto_minor_correct_act.triggered.connect(self.toggle_auto_minor_correct)
-        proof_sub.addAction(self.auto_minor_correct_act)
 
         tts_sub = write_menu.addMenu("Read Aloud (TTS)")
         self.act_tts_speak = tts_sub.addAction("Read Selection / From Cursor", self.read_aloud_current)
@@ -606,7 +600,7 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
         cfg_goals_sub.addAction("Set Daily Active Time Goal...", self.edit_time_goal)
         cfg_goals_sub.addAction("Add Backlogged Words...", self.add_backlog)
 
-        # 4. View
+        # 4. View (streamlined — display, theme, focus presets and layout presets live in Preferences & Command Palette)
         view_menu = menubar.addMenu("&View")
         self.read_mode_act = QAction("Reading / Preview Mode", self, checkable=True, checked=False)
         self.read_mode_act.setShortcut(QKeySequence("Ctrl+Shift+V"))
@@ -619,106 +613,36 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
         self.continuous_act.triggered.connect(self.toggle_continuous_mode)
         view_menu.addAction(self.continuous_act)
         view_menu.addSeparator()
-        self.focus_act = QAction("Focus Mode (Apply Preset)", self, checkable=True, checked=False)
+        self.focus_act = QAction("Focus Mode", self, checkable=True, checked=False)
         self.focus_act.setShortcut(QKeySequence(sc["focus_mode"]))
         self.focus_act.triggered.connect(self.toggle_focus_mode)
         view_menu.addAction(self.focus_act)
-        self.focus_preset_menu = view_menu.addMenu("Focus Mode Preset")
-        self._rebuild_focus_presets_menu()
         self.fullscreen_act = QAction("Fullscreen Window", self, checkable=True, checked=False)
         self.fullscreen_act.setShortcut(QKeySequence(sc["fullscreen"]))
         self.fullscreen_act.triggered.connect(self.toggle_fullscreen)
         view_menu.addAction(self.fullscreen_act)
         view_menu.addSeparator()
-
-        display_sub = view_menu.addMenu("Editor Display")
-        self.act_show_inline_images = QAction("Show Inline Images", self, checkable=True, checked=self.show_inline_images)
-        self.act_show_inline_images.triggered.connect(self.toggle_inline_images)
-        display_sub.addAction(self.act_show_inline_images)
-        self.typewriter_act = QAction("Typewriter Scrolling", self, checkable=True, checked=self.typewriter_mode)
-        self.typewriter_act.triggered.connect(self.toggle_typewriter_mode)
-        display_sub.addAction(self.typewriter_act)
-        self.dim_para_act = QAction("Dim Inactive Paragraphs", self, checkable=True, checked=self.dim_paragraphs)
-        self.dim_para_act.triggered.connect(self.toggle_dim_paragraphs)
-        display_sub.addAction(self.dim_para_act)
-        self.calm_focus_bar_act = QAction("Calm Focus Bar (Hide Numbers in Focus Mode)", self, checkable=True, checked=self.calm_focus_bar)
-        self.calm_focus_bar_act.triggered.connect(self.toggle_calm_focus_bar)
-        display_sub.addAction(self.calm_focus_bar_act)
-        self.delayed_spell_act = QAction("Delay Spellcheck While Typing", self, checkable=True, checked=self.delayed_spellcheck)
-        self.delayed_spell_act.triggered.connect(self.toggle_delayed_spellcheck)
-        display_sub.addAction(self.delayed_spell_act)
-        self.prompt_crumb_act = QAction("Prompt Next Step on Switch / Close", self, checkable=True, checked=self.prompt_breadcrumb_on_close)
-        self.prompt_crumb_act.triggered.connect(self.toggle_prompt_breadcrumb_on_close)
-        display_sub.addAction(self.prompt_crumb_act)
-        display_sub.addSeparator()
-        display_sub.addAction("Zoom In", lambda: self.zoom_editor(1), QKeySequence("Ctrl+="))
-        display_sub.addAction("Zoom Out", lambda: self.zoom_editor(-1), QKeySequence("Ctrl+-"))
-        display_sub.addAction("Reset Zoom", self.reset_editor_zoom, QKeySequence("Ctrl+0"))
-        display_sub.addSeparator()
-        width_sub = display_sub.addMenu("Reading Width")
-        for w_lbl, w_px in (("Narrow (640px)", 640), ("Standard (760px)", 760), ("Wide (920px)", 920), ("Full (1120px)", 1120)):
-            width_sub.addAction(w_lbl, lambda checked=False, px=w_px: self.set_editor_max_width(px))
-
-        layout_menu = view_menu.addMenu("Panels && Layout")
-        self.toggle_left_act = QAction("Toggle Left Sidebar (Chapters)", self, checkable=True, checked=self._show_left_pane)
+        self.toggle_left_act = QAction("Toggle Chapters Sidebar", self, checkable=True, checked=self._show_left_pane)
         self.toggle_left_act.setShortcut(QKeySequence(sc["toggle_left"]))
         self.toggle_left_act.triggered.connect(self.toggle_left_pane)
-        layout_menu.addAction(self.toggle_left_act)
-        self.toggle_notes_act = QAction("Toggle Right Notes Pane", self, checkable=True, checked=self._show_notes_pane)
+        view_menu.addAction(self.toggle_left_act)
+        self.toggle_notes_act = QAction("Toggle Notes Pane", self, checkable=True, checked=self._show_notes_pane)
         self.toggle_notes_act.setShortcut(QKeySequence(sc["toggle_notes"]))
         self.toggle_notes_act.triggered.connect(self.toggle_notes_pane)
-        layout_menu.addAction(self.toggle_notes_act)
+        view_menu.addAction(self.toggle_notes_act)
         self.split_view_act = QAction("Side-by-Side Reference View", self, checkable=True, checked=False)
         self.split_view_act.setShortcut(QKeySequence(sc["split_view"]))
         self.split_view_act.triggered.connect(self.toggle_split_view)
-        layout_menu.addAction(self.split_view_act)
-        self.min_fmt_bar_act = QAction("Minimize Format Bar (Hover to Reveal)", self, checkable=True, checked=self.format_bar_minimized)
-        self.min_fmt_bar_act.triggered.connect(lambda checked=False: self.set_format_bar_minimized(checked))
-        layout_menu.addAction(self.min_fmt_bar_act)
+        view_menu.addAction(self.split_view_act)
         if not IS_PUBLIC:
             self.act_spotify_bar = QAction("Spotify Mini-Player (Bottom Bar)", self, checkable=True, checked=self.show_spotify_bar)
             self.act_spotify_bar.triggered.connect(self.toggle_spotify_bar)
-            layout_menu.addAction(self.act_spotify_bar)
-        layout_menu.addSeparator()
-        pos_menu = layout_menu.addMenu("Panel Positions")
-        ch_pos_menu = pos_menu.addMenu("Chapters Sidebar")
-        self._layout_acts = {}
-        for pos, lbl in (("left", "Left"), ("right", "Right"), ("companion", "Companion Window (2nd Screen)")):
-            a = QAction(lbl, self, checkable=True, checked=(self.panel_layout["chapters"] == pos))
-            a.triggered.connect(lambda checked=False, p=pos: self.set_panel_location("chapters", p))
-            ch_pos_menu.addAction(a)
-            self._layout_acts[("chapters", pos)] = a
-        nt_pos_menu = pos_menu.addMenu("Notes && Worldbuilding")
-        for pos, lbl in (("left", "Left"), ("right", "Right"), ("bottom", "Bottom"), ("companion", "Companion Window (2nd Screen)")):
-            a = QAction(lbl, self, checkable=True, checked=(self.panel_layout["notes"] == pos))
-            a.triggered.connect(lambda checked=False, p=pos: self.set_panel_location("notes", p))
-            nt_pos_menu.addAction(a)
-            self._layout_acts[("notes", pos)] = a
-        self.tl_pos_menu = pos_menu.addMenu("Story Timeline")
-        for pos, lbl in (("bottom", "Dock at Bottom"), ("popout", "Pop-out Window"), ("companion", "Companion Window (2nd Screen)")):
-            a = QAction(lbl, self, checkable=True, checked=(self.panel_layout["timeline"] == pos))
-            a.triggered.connect(lambda checked=False, p=pos: self.set_panel_location("timeline", p))
-            self.tl_pos_menu.addAction(a)
-            self._layout_acts[("timeline", pos)] = a
-        if _HAS_SARDINIA_MAP:
-            self.act_map_companion = QAction("Sardinia Map in Companion Window (2nd Screen)", self, checkable=True, checked=self._map_in_companion)
-            self.act_map_companion.triggered.connect(self.toggle_sardinia_map_companion)
-            pos_menu.addAction(self.act_map_companion)
-        layout_menu.addAction("Swap Left && Right Panels", self.swap_side_panels)
-        comp_menu = layout_menu.addMenu("Companion Window (2nd Screen)")
-        comp_menu.addAction("Send All Panels to Companion Window", self.send_all_panels_to_companion)
-        comp_menu.addAction("Dock All Companion Panels Back", self.dock_all_companion_panels)
-        layout_menu.addSeparator()
-        layout_menu.addAction("Restore All Notes Tabs", self._restore_all_tabs)
-        layout_menu.addAction("Reset Default Layout", self.reset_panel_layout)
-
-        theme_menu = view_menu.addMenu("Theme")
-        self._theme_actions = {}
-        for t_name in THEMES.keys():
-            act = QAction(t_name, self, checkable=True, checked=(t_name == self.current_theme))
-            act.triggered.connect(lambda checked=False, n=t_name: self.apply_theme(n))
-            theme_menu.addAction(act)
-            self._theme_actions[t_name] = act
+            view_menu.addAction(self.act_spotify_bar)
+        view_menu.addAction("Restore All Notes Tabs", self._restore_all_tabs)
+        view_menu.addSeparator()
+        view_menu.addAction("Zoom In", lambda: self.zoom_editor(1), QKeySequence("Ctrl+="))
+        view_menu.addAction("Zoom Out", lambda: self.zoom_editor(-1), QKeySequence("Ctrl+-"))
+        view_menu.addAction("Reset Zoom", self.reset_editor_zoom, QKeySequence("Ctrl+0"))
         view_menu.addSeparator()
         self.act_refresh = view_menu.addAction("Full App Refresh", self.refresh_app, QKeySequence(sc["refresh_app"]))
         self.act_refresh.setShortcutContext(Qt.ApplicationShortcut)
@@ -730,9 +654,6 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
         self.act_report_bug = help_menu.addAction("Report a Bug / Log Issue...", self.open_bug_report_dialog)
         help_menu.addSeparator()
         self.act_check_updates = help_menu.addAction("Check for Updates...", self.check_for_updates_manual)
-        self.act_auto_updates = QAction("Auto-Check for Updates on Launch", self, checkable=True, checked=self.auto_check_updates)
-        self.act_auto_updates.triggered.connect(self.toggle_auto_check_updates)
-        help_menu.addAction(self.act_auto_updates)
         help_menu.addSeparator()
         help_menu.addAction(f"About {PROFILE['app_name']}...", self.show_about_dialog)
 
@@ -915,6 +836,61 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
         self.reentry_banner.dismiss_clicked.connect(lambda: self.reentry_banner.setVisible(False))
         center_layout.addWidget(self.reentry_banner)
 
+        # Compact view & panel switcher bar above the editor (all reachable at 1000px & 1366px)
+        self.view_bar = QFrame()
+        self.view_bar.setObjectName("ViewSwitcherBar")
+        self.view_bar.setFixedHeight(30)
+        vb_lay = QHBoxLayout(self.view_bar)
+        vb_lay.setContentsMargins(6, 2, 6, 2)
+        vb_lay.setSpacing(4)
+        self.read_mode_btn = QPushButton("Read")
+        self.read_mode_btn.setCheckable(True)
+        self.read_mode_btn.setToolTip("Toggle Reading / Preview Mode (Ctrl+Shift+V)")
+        self.read_mode_btn.setFocusPolicy(Qt.NoFocus)
+        self.read_mode_btn.toggled.connect(self.toggle_read_mode)
+        self.corkboard_btn = QPushButton("Corkboard")
+        self.corkboard_btn.setCheckable(True)
+        self.corkboard_btn.setToolTip("Toggle Corkboard / Synopsis Cards view")
+        self.corkboard_btn.setFocusPolicy(Qt.NoFocus)
+        self.corkboard_btn.toggled.connect(self.toggle_corkboard_mode)
+        self.continuous_btn = QPushButton("Continuous")
+        self.continuous_btn.setCheckable(True)
+        self.continuous_btn.setToolTip("Toggle editable Continuous Multi-File View (Scrivenings)")
+        self.continuous_btn.setFocusPolicy(Qt.NoFocus)
+        self.continuous_btn.toggled.connect(self.toggle_continuous_mode)
+        self.split_btn = QPushButton("Split")
+        self.split_btn.setCheckable(True)
+        self.split_btn.setToolTip("Toggle side-by-side reference view (Ctrl+\\)")
+        self.split_btn.setFocusPolicy(Qt.NoFocus)
+        self.split_btn.clicked.connect(lambda: self.split_view_act.trigger())
+        self.left_pane_btn = QPushButton("Chapters")
+        self.left_pane_btn.setCheckable(True)
+        self.left_pane_btn.setChecked(self._show_left_pane)
+        self.left_pane_btn.setToolTip("Show / Hide left sidebar (Ctrl+Shift+S)")
+        self.left_pane_btn.setFocusPolicy(Qt.NoFocus)
+        self.left_pane_btn.toggled.connect(self.toggle_left_pane)
+        self.notes_pane_btn = QPushButton("Notes")
+        self.notes_pane_btn.setCheckable(True)
+        self.notes_pane_btn.setChecked(self._show_notes_pane)
+        self.notes_pane_btn.setToolTip("Show / Hide Worldbuilding & Notes pane (Ctrl+Shift+N)")
+        self.notes_pane_btn.setFocusPolicy(Qt.NoFocus)
+        self.notes_pane_btn.toggled.connect(self.toggle_notes_pane)
+        self.timeline_pane_btn = QPushButton("Timeline")
+        self.timeline_pane_btn.setCheckable(True)
+        self.timeline_pane_btn.setChecked(self._show_timeline_dock)
+        self.timeline_pane_btn.setToolTip("Show / Hide Story Timeline (Ctrl+Shift+T)")
+        self.timeline_pane_btn.setFocusPolicy(Qt.NoFocus)
+        self.timeline_pane_btn.toggled.connect(self._on_timeline_btn_toggled)
+        vb_lay.addWidget(self.read_mode_btn)
+        vb_lay.addWidget(self.corkboard_btn)
+        vb_lay.addWidget(self.continuous_btn)
+        vb_lay.addWidget(self.split_btn)
+        vb_lay.addStretch(1)
+        vb_lay.addWidget(self.left_pane_btn)
+        vb_lay.addWidget(self.notes_pane_btn)
+        vb_lay.addWidget(self.timeline_pane_btn)
+        center_layout.addWidget(self.view_bar)
+
         self.format_bar = _HorizontalScrollArea(base_height=34, bar_extra=6)
         self.format_bar.setObjectName("FormatBarScroll")
         fmt_inner = QWidget()
@@ -922,17 +898,6 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
         fmt_lay = QHBoxLayout(fmt_inner)
         fmt_lay.setContentsMargins(6, 3, 6, 3)
         fmt_lay.setSpacing(4)
-        self.left_pane_btn = QPushButton("Chapters")
-        self.left_pane_btn.setCheckable(True)
-        self.left_pane_btn.setChecked(self._show_left_pane)
-        self.left_pane_btn.setToolTip("Show / Hide left sidebar (Ctrl+Shift+S)")
-        self.left_pane_btn.setFocusPolicy(Qt.NoFocus)
-        self.left_pane_btn.toggled.connect(self.toggle_left_pane)
-        fmt_lay.addWidget(self.left_pane_btn)
-        self.fmt_sep0 = QFrame()
-        self.fmt_sep0.setFrameShape(QFrame.VLine)
-        self.fmt_sep0.setFrameShadow(QFrame.Plain)
-        fmt_lay.addWidget(self.fmt_sep0)
         self.undo_btn = QPushButton("↶")
         self.undo_btn.setFixedSize(26, 24)
         self.undo_btn.setFocusPolicy(Qt.NoFocus)
@@ -947,6 +912,10 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
         self.redo_btn.clicked.connect(lambda: self.editor.redo() if hasattr(self, "editor") else None)
         fmt_lay.addWidget(self.undo_btn)
         fmt_lay.addWidget(self.redo_btn)
+        self.fmt_sep0 = QFrame()
+        self.fmt_sep0.setFrameShape(QFrame.VLine)
+        self.fmt_sep0.setFrameShadow(QFrame.Plain)
+        fmt_lay.addWidget(self.fmt_sep0)
         self.style_btns = {}
         for key, label, tip in [
             ("title", "Title", "Title (# )"),
@@ -1006,49 +975,11 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
             fmt_lay.addWidget(ib)
 
         fmt_lay.addStretch(1)
-        self.read_mode_btn = QPushButton("Read")
-        self.read_mode_btn.setCheckable(True)
-        self.read_mode_btn.setToolTip("Toggle Reading / Preview Mode (Ctrl+Shift+V)")
-        self.read_mode_btn.setFocusPolicy(Qt.NoFocus)
-        self.read_mode_btn.toggled.connect(self.toggle_read_mode)
-        fmt_lay.addWidget(self.read_mode_btn)
-        self.corkboard_btn = QPushButton("Corkboard")
-        self.corkboard_btn.setCheckable(True)
-        self.corkboard_btn.setToolTip("Toggle Corkboard / Synopsis Cards view")
-        self.corkboard_btn.setFocusPolicy(Qt.NoFocus)
-        self.corkboard_btn.toggled.connect(self.toggle_corkboard_mode)
-        fmt_lay.addWidget(self.corkboard_btn)
-        self.continuous_btn = QPushButton("Continuous")
-        self.continuous_btn.setCheckable(True)
-        self.continuous_btn.setToolTip("Toggle editable Continuous Multi-File View (Scrivenings)")
-        self.continuous_btn.setFocusPolicy(Qt.NoFocus)
-        self.continuous_btn.toggled.connect(self.toggle_continuous_mode)
-        fmt_lay.addWidget(self.continuous_btn)
-        self.split_btn = QPushButton("Split")
-        self.split_btn.setCheckable(True)
-        self.split_btn.setToolTip("Toggle side-by-side reference view (Ctrl+\\)")
-        self.split_btn.setFocusPolicy(Qt.NoFocus)
-        self.split_btn.clicked.connect(lambda: self.split_view_act.trigger())
-        fmt_lay.addWidget(self.split_btn)
         self.styles_cfg_btn = QPushButton("Aa Styles")
-        self.styles_cfg_btn.setToolTip("Customize Title, Subtitle & Main Text fonts and sizes (also in View menu)")
+        self.styles_cfg_btn.setToolTip("Customize Title, Subtitle and Main Text fonts and sizes")
         self.styles_cfg_btn.setFocusPolicy(Qt.NoFocus)
         self.styles_cfg_btn.clicked.connect(self.configure_typography)
         fmt_lay.addWidget(self.styles_cfg_btn)
-        self.notes_pane_btn = QPushButton("Notes")
-        self.notes_pane_btn.setCheckable(True)
-        self.notes_pane_btn.setChecked(self._show_notes_pane)
-        self.notes_pane_btn.setToolTip("Show / Hide Worldbuilding & Notes pane (Ctrl+Shift+N)")
-        self.notes_pane_btn.setFocusPolicy(Qt.NoFocus)
-        self.notes_pane_btn.toggled.connect(self.toggle_notes_pane)
-        fmt_lay.addWidget(self.notes_pane_btn)
-        self.timeline_pane_btn = QPushButton("Timeline")
-        self.timeline_pane_btn.setCheckable(True)
-        self.timeline_pane_btn.setChecked(self._show_timeline_dock)
-        self.timeline_pane_btn.setToolTip("Show / Hide Story Timeline (Ctrl+Shift+T)")
-        self.timeline_pane_btn.setFocusPolicy(Qt.NoFocus)
-        self.timeline_pane_btn.toggled.connect(self._on_timeline_btn_toggled)
-        fmt_lay.addWidget(self.timeline_pane_btn)
         self.fmt_min_btn = QPushButton("▲")
         self.fmt_min_btn.setFixedSize(24, 24)
         self.fmt_min_btn.setFocusPolicy(Qt.NoFocus)
@@ -1710,6 +1641,8 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
         self.stats_label = QLabel("No folder loaded")
         self.stats_label.setMinimumWidth(0)
         self.stats_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.stats_label.setCursor(Qt.PointingHandCursor)
+        self.stats_label.installEventFilter(self)
         self.sel_words_lbl = QLabel("")
         self.sel_words_lbl.setVisible(False)
         self.daily_goal_bar = QProgressBar()
@@ -1722,12 +1655,6 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
         self.sprint_btn = QPushButton("Start Sprint")
         self.sprint_btn.setFixedWidth(110)
         self.sprint_btn.clicked.connect(self.toggle_sprint)
-        self.backup_btn = QPushButton("Backup Now")
-        self.backup_btn.setFixedWidth(110)
-        self.backup_btn.clicked.connect(self.run_cloud_backup)
-        self.pause_btn = QPushButton("Pause Timer")
-        self.pause_btn.setFixedWidth(115)
-        self.pause_btn.clicked.connect(self.toggle_pause)
         bar.addWidget(self.stats_label, 1)
         bar.addWidget(self.sel_words_lbl)
         bar.addWidget(self.daily_goal_bar)
@@ -1738,8 +1665,6 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
             self.spotify_bar = SpotifyMiniBar(enabled=self.show_spotify_bar, parent=bar_inner)
             bar.addWidget(self.spotify_bar)
         bar.addWidget(self.sprint_btn)
-        bar.addWidget(self.backup_btn)
-        bar.addWidget(self.pause_btn)
         self.bottom_bar_scroll.setWidget(bar_inner)
         main_layout.addWidget(self.bottom_bar_scroll)
 
@@ -1766,6 +1691,13 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
             self.reentry_banner.apply_theme(t)
         if hasattr(self, "sprint_complete_banner"):
             self.sprint_complete_banner.apply_theme(t)
+        if hasattr(self, "view_bar"):
+            self.view_bar.setStyleSheet(
+                f"QFrame#ViewSwitcherBar {{ background-color: {t['bg_panel']}; border: 1px solid {t['border']}; border-radius: 4px; }} "
+                f"QFrame#ViewSwitcherBar QPushButton {{ background: transparent; color: {t['muted']}; border: 1px solid transparent; padding: 2px 7px; border-radius: 3px; font-size: 11px; font-weight: bold; }} "
+                f"QFrame#ViewSwitcherBar QPushButton:hover {{ background: {t['btn_hover']}; color: {t['text']}; }} "
+                f"QFrame#ViewSwitcherBar QPushButton:checked {{ background: {t['btn_hover']}; color: {t['accent']}; border: 1px solid {t['accent']}; }}"
+            )
         self.format_bar.setStyleSheet(
             f"QScrollArea#FormatBarScroll {{ background-color: {t['bg_panel']}; border: 1px solid {t['border']}; border-radius: 4px; }} "
             f"QScrollArea#FormatBarScroll > QWidget > QWidget {{ background: transparent; border: none; }} "
@@ -1791,8 +1723,7 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
         if hasattr(self, "wiki_nav_bar"):
             self.wiki_nav_bar.setStyleSheet(f"background-color: {t['bg_panel']}; border: 1px solid {t['border']}; border-radius: 4px;")
             self.wiki_breadcrumb_lbl.setStyleSheet(f"color: {t['muted']}; font-weight: bold; border: none; padding: 0px 4px;")
-        self.styles_cfg_btn.setStyleSheet(f"QPushButton {{ background: transparent; color: {t['muted']}; padding: 3px 8px; border-radius: 4px; font-weight: normal; }} QPushButton:hover {{ background: {t['btn_hover']}; color: {t['text']}; }}")
-        self.split_btn.setStyleSheet(f"QPushButton {{ background: transparent; color: {t['muted']}; padding: 3px 8px; border-radius: 4px; font-weight: normal; }} QPushButton:hover {{ background: {t['btn_hover']}; color: {t['text']}; }}")
+        self.styles_cfg_btn.setStyleSheet(f"QPushButton {{ background: transparent; color: {t['muted']}; padding: 2px 7px; border-radius: 4px; font-weight: normal; font-size: 11px; }} QPushButton:hover {{ background: {t['btn_hover']}; color: {t['text']}; }}")
         for ib in getattr(self, "inline_btns", []):
             ib.setStyleSheet(f"QPushButton {{ background: transparent; color: {t['text']}; border-radius: 4px; padding: 2px; }} QPushButton:hover {{ background: {t['btn_hover']}; }}")
         hide_qss = (
@@ -1979,10 +1910,12 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
         t = THEMES[self.current_theme]
         if self.is_dirty:
             self.save_dot_lbl.setText("● Unsaved")
+            self.save_dot_lbl.setToolTip("Unsaved changes")
             self.save_dot_lbl.setStyleSheet(f"color: {t['accent']}; font-size: 11px; font-weight: bold; padding: 0 4px;")
         else:
             ok_col = t["stages"].get("Done", "#a6e3a1")
             self.save_dot_lbl.setText("● Saved")
+            self.save_dot_lbl.setToolTip(f"Saved at {self.last_saved_str}" if self.last_saved_str else "All changes saved")
             self.save_dot_lbl.setStyleSheet(f"color: {ok_col}; font-size: 11px; padding: 0 4px;")
 
     def _sync_welcome_state(self):
@@ -1993,6 +1926,8 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
             if hasattr(self, "stage_pill_btn"):
                 self.stage_pill_btn.setVisible(has_proj and bool(self.current_rel_path))
                 self.outline_btn.setVisible(has_proj and not (getattr(self, "_read_mode", False) and self.app_mode == "wiki"))
+            if hasattr(self, "view_bar"):
+                self.view_bar.setVisible(has_proj)
             self.format_bar.setVisible(has_proj and (not self.format_bar_minimized or self._fmt_hover_revealed))
             if hasattr(self, "format_bar_host"):
                 self.format_bar_host.setVisible(has_proj)
@@ -3853,8 +3788,44 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
         if not self.tracker:
             return
         paused = self.tracker.toggle_pause()
-        self.pause_btn.setText("Resume Timer" if paused else "Pause Timer")
+        self.show_toast("Timer paused" if paused else "Timer resumed")
         self.refresh_bottom_bar()
+
+    def _show_bottom_stats_menu(self):
+        if not self.tracker:
+            return
+        menu = QMenu(self.stats_label)
+        for line in getattr(self, "_full_stats_lines", []):
+            act = QAction(line, menu)
+            act.setEnabled(False)
+            menu.addAction(act)
+        if getattr(self, "_full_stats_lines", []):
+            menu.addSeparator()
+        pause_lbl = "Resume Timer" if self.tracker.is_paused else "Pause Timer"
+        menu.addAction(pause_lbl, self.toggle_pause)
+        bkp_act = menu.addAction("Backup to Cloud Now", lambda: self.run_cloud_backup(False))
+        if self.backup_worker is not None and self.backup_worker.isRunning():
+            bkp_act.setText("Backing up...")
+            bkp_act.setEnabled(False)
+        elif self._reconnect_worker is not None and self._reconnect_worker.isRunning():
+            bkp_act.setText("Reconnecting...")
+            bkp_act.setEnabled(False)
+        menu.addSeparator()
+        menu.addAction("Detailed Progress Report...", self.show_detailed_stats)
+        menu.addAction("Writing History && Streak Heatmap...", self.show_history_window)
+        hint = menu.sizeHint()
+        pos = self.stats_label.mapToGlobal(self.stats_label.rect().topLeft())
+        pos.setY(pos.y() - hint.height() - 2)
+        menu.exec(pos)
+
+    def _set_compact_bottom_stats(self, text, detail_lines, color_css):
+        self._full_stats_lines = list(detail_lines)
+        self.stats_label.setStyleSheet(f"font-weight: bold; color: {color_css}; padding: 4px 8px;")
+        self.stats_label.setText(text)
+        tip = "\n".join(detail_lines)
+        if tip:
+            tip += "\n\nClick for more stats, Backup Now and Pause Timer"
+        self.stats_label.setToolTip(tip)
 
     def refresh_bottom_bar(self):
         if not self.tracker:
@@ -3921,11 +3892,28 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
             st_sp = self.spotify_bar._last_state
             has_media = not (st_sp.get("status") == "Stopped" and not st_sp.get("title"))
             self.spotify_bar.setVisible(self.show_spotify_bar and has_media and (self.focus_mode or self.width() >= 960))
+        tag = "  [PAUSED]" if self.tracker.is_paused else ("  [IDLE]" if self.tracker.is_idle_paused() else "")
+        paused_short = "  [PAUSED]" if self.tracker.is_paused else ""
+        t_goal_m = s["daily_time_goal_mins"]
+        time_lbl = f"Time: {format_duration(s['today_secs'])}/{t_goal_m}m" if t_goal_m > 0 else f"Time: {format_duration(s['today_secs'])}"
+        saved_line = f"Last saved: {self.last_saved_str}" if self.last_saved_str else "All changes saved"
+        common_details = [
+            f"Today: {s['today_words']:,}" + (f" / {s['daily_goal']:,} words" if s["daily_goal"] > 0 else " words"),
+            f"This week: {s['week_words']:,}" + (f" / {s['weekly_goal']:,} words" if s["weekly_goal"] > 0 else " words"),
+            f"Project total: {s['book_total']:,}" + (f" / {s['book_goal']:,} words" if s["book_goal"] > 0 else " words"),
+            f"This file: {ch_words:,} words",
+            time_lbl + (f"  •  {s['pace_wph']:,} wph" if s["pace_wph"] > 0 else "") + tag,
+            saved_line,
+        ]
+        today_short = (
+            f"Today: {s['today_words']:,}/{s['daily_goal']:,}w{paused_short} ▾"
+            if s["daily_goal"] > 0
+            else f"Today: {s['today_words']:,}w{paused_short} ▾"
+        )
         if self.app_mode == "uni":
             if self.current_rel_path and self.tracker.is_lecture_note(self.current_rel_path):
-                self.stats_label.setStyleSheet(f"font-weight: bold; color: {t['text']}; padding: 4px 8px;")
-                cap_str = f"Lecture Note: {ch_words:,} words"
-                self.stats_label.setText(f"{cap_str}  |  Today: {s['today_words']:,}w{time_str}{pace}{tag}" + (f"  |  Saved {self.last_saved_str}" if self.last_saved_str else ""))
+                cap_str = f"Lecture Note: {ch_words:,}w"
+                self._set_compact_bottom_stats(f"{cap_str}  |  {today_short}", [cap_str, *common_details], t["text"])
             else:
                 cap = self.tracker.get_word_cap(self.current_rel_path) if self.current_rel_path else 0
                 due = self.tracker.get_due_countdown(self.current_rel_path) if self.current_rel_path else ""
@@ -3940,48 +3928,20 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
                     if ch_words > high_ok:
                         over_pct = int(round(((ch_words - cap) / float(max(1, cap))) * 100))
                         cap_str = f"Essay: {ch_words:,}/{cap:,}w (+{over_pct}% over cap — trim when editing){due_part}"
-                        self.stats_label.setStyleSheet(f"font-weight: bold; color: {amber_col}; padding: 4px 8px;")
+                        cap_col = amber_col
                     elif ch_words > cap:
-                        cap_str = f"Essay: {ch_words:,}/{cap:,}w [Safe: {low_ok:,}–{high_ok:,}] (+{ch_words - cap:,}w in +10% buffer){due_part}"
-                        self.stats_label.setStyleSheet(f"font-weight: bold; color: {t['accent']}; padding: 4px 8px;")
+                        cap_str = f"Essay: {ch_words:,}/{cap:,}w [Safe: {low_ok:,}–{high_ok:,}]{due_part}"
+                        cap_col = t["accent"]
                     elif ch_words >= low_ok:
-                        cap_str = f"Essay: {ch_words:,}/{cap:,}w [In ±10% Safe Zone: {low_ok:,}–{high_ok:,}]{due_part}"
-                        self.stats_label.setStyleSheet("font-weight: bold; color: #a6e3a1; padding: 4px 8px;")
+                        cap_str = f"Essay: {ch_words:,}/{cap:,}w [In ±10% Safe Zone]{due_part}"
+                        cap_col = "#a6e3a1"
                     else:
-                        cap_str = f"Essay: {ch_words:,}/{cap:,}w [Safe: {low_ok:,}–{high_ok:,}] ({low_ok - ch_words:,}w to -10% min){due_part}"
-                        self.stats_label.setStyleSheet(f"font-weight: bold; color: {t['text']}; padding: 4px 8px;")
+                        cap_str = f"Essay: {ch_words:,}/{cap:,}w [Safe: {low_ok:,}–{high_ok:,}]{due_part}"
+                        cap_col = t["text"]
                 else:
-                    cap_str = f"Essay: {ch_words:,} words{due_part}"
-                    self.stats_label.setStyleSheet(f"font-weight: bold; color: {t['text']}; padding: 4px 8px;")
-                self.stats_label.setText(f"{cap_str}  |  Today: {s['today_words']:,}w{time_str}{pace}{tag}" + (f"  |  Saved {self.last_saved_str}" if self.last_saved_str else ""))
-        elif self.app_mode == "campaign":
-            self.stats_label.setStyleSheet(f"font-weight: bold; color: {t['text']}; padding: 4px 8px;")
-            self.stats_label.setText(f"Session: {ch_words:,}w  |  Campaign: {s['book_total']:,}w  |  Today: {s['today_words']:,}w{time_str}{pace}{tag}" + (f"  |  Saved {self.last_saved_str}" if self.last_saved_str else ""))
-        elif self.app_mode == "journal":
-            st = self._get_app_streak_stats()
-            month_days = st.get("days_written_this_month", 0)
-            self.stats_label.setStyleSheet(f"font-weight: bold; color: {t['text']}; padding: 4px 8px;")
-            self.stats_label.setText(f"Entry: {ch_words:,}w  |  Streak: {st['current_streak']}d ({month_days}d this month)  |  Today: {s['today_words']:,}w{time_str}{tag}" + (f"  |  Saved {self.last_saved_str}" if self.last_saved_str else ""))
-        elif self.app_mode == "screenplay":
-            sc_mins = round(ch_words / 220.0, 1)
-            tot_mins = int(round(s["book_total"] / 220.0))
-            self.stats_label.setStyleSheet(f"font-weight: bold; color: {t['text']}; padding: 4px 8px;")
-            self.stats_label.setText(f"Scene: {ch_words:,}w (~{sc_mins:.1f} min)  |  Script: {s['book_total']:,}w (~{tot_mins} min){time_str}{tag}" + (f"  |  Saved {self.last_saved_str}" if self.last_saved_str else ""))
-        elif self.app_mode == "short_story":
-            cap = self.tracker.get_word_cap(self.current_rel_path) if self.current_rel_path else 0
-            if cap > 0 and self.current_rel_path:
-                lo, hi = int(round(cap * 0.90)), int(round(cap * 1.10))
-                col = amber_col if ch_words > hi else (t["accent"] if ch_words > cap else ("#a6e3a1" if ch_words >= lo else t["text"]))
-                if ch_words > hi:
-                    over_pct = int(round(((ch_words - cap) / float(max(1, cap))) * 100))
-                    st_txt = f"Story: {ch_words:,}/{cap:,}w (+{over_pct}% over cap — trim when editing)  |  Today: {s['today_words']:,}w{time_str}{tag}"
-                else:
-                    st_txt = f"Story: {ch_words:,}/{cap:,}w [Safe: {lo:,}–{hi:,}]  |  Today: {s['today_words']:,}w{time_str}{tag}"
-                self.stats_label.setStyleSheet(f"font-weight: bold; color: {col}; padding: 4px 8px;")
-                self.stats_label.setText(st_txt)
-            else:
-                self.stats_label.setStyleSheet(f"font-weight: bold; color: {t['text']}; padding: 4px 8px;")
-                self.stats_label.setText(f"Story: {ch_words:,}w  |  Collection: {s['book_total']:,}w  |  Today: {s['today_words']:,}w{time_str}{tag}")
+                    cap_str = f"Essay: {ch_words:,}w{due_part}"
+                    cap_col = t["text"]
+                self._set_compact_bottom_stats(f"{cap_str}  |  {today_short}", [cap_str, *common_details], cap_col)
         elif self.app_mode == "research":
             cap = self.tracker.get_word_cap(self.current_rel_path) if self.current_rel_path else 0
             due = self.tracker.get_due_countdown(self.current_rel_path) if self.current_rel_path else ""
@@ -3997,48 +3957,72 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
                     if ch_words > high_ok:
                         over_pct = int(round(((ch_words - cap) / float(max(1, cap))) * 100))
                         sec_str = f"Section: {ch_words:,}/{cap:,}w (+{over_pct}% over cap — trim when editing){due_part}"
-                        self.stats_label.setStyleSheet(f"font-weight: bold; color: {amber_col}; padding: 4px 8px;")
+                        sec_col = amber_col
                     elif ch_words > cap:
-                        sec_str = f"Section: {ch_words:,}/{cap:,}w [Safe: {low_ok:,}–{high_ok:,}] (+{ch_words - cap:,}w in +10% buffer){due_part}"
-                        self.stats_label.setStyleSheet(f"font-weight: bold; color: {t['accent']}; padding: 4px 8px;")
+                        sec_str = f"Section: {ch_words:,}/{cap:,}w [Safe: {low_ok:,}–{high_ok:,}]{due_part}"
+                        sec_col = t["accent"]
                     elif ch_words >= low_ok:
-                        sec_str = f"Section: {ch_words:,}/{cap:,}w [In ±10% Safe Zone: {low_ok:,}–{high_ok:,}]{due_part}"
-                        self.stats_label.setStyleSheet("font-weight: bold; color: #a6e3a1; padding: 4px 8px;")
+                        sec_str = f"Section: {ch_words:,}/{cap:,}w [In ±10% Safe Zone]{due_part}"
+                        sec_col = "#a6e3a1"
                     else:
-                        sec_str = f"Section: {ch_words:,}/{cap:,}w [Safe: {low_ok:,}–{high_ok:,}] ({low_ok - ch_words:,}w to -10% min){due_part}"
-                        self.stats_label.setStyleSheet(f"font-weight: bold; color: {t['text']}; padding: 4px 8px;")
+                        sec_str = f"Section: {ch_words:,}/{cap:,}w [Safe: {low_ok:,}–{high_ok:,}]{due_part}"
+                        sec_col = t["text"]
                 else:
                     sec_str = f"Section: {ch_words:,}w{due_part}"
-                    self.stats_label.setStyleSheet(f"font-weight: bold; color: {t['text']}; padding: 4px 8px;")
-                self.stats_label.setText(f"{sec_str}  |  Project: {s['book_total']:,}w  |  Today: {s['today_words']:,}w{time_str}{pace}{tag}")
+                    sec_col = t["text"]
+                self._set_compact_bottom_stats(f"{sec_str}  |  {today_short}", [sec_str, *common_details], sec_col)
             else:
-                self.stats_label.setStyleSheet(f"font-weight: bold; color: {t['text']}; padding: 4px 8px;")
-                self.stats_label.setText(f"Section: {ch_words:,}w  |  Project: {s['book_total']:,}w  |  Today: {s['today_words']:,}w{time_str}{pace}{tag}")
+                self._set_compact_bottom_stats(today_short, common_details, t["text"])
+        elif self.app_mode == "short_story":
+            cap = self.tracker.get_word_cap(self.current_rel_path) if self.current_rel_path else 0
+            if cap > 0 and self.current_rel_path:
+                lo, hi = int(round(cap * 0.90)), int(round(cap * 1.10))
+                col = amber_col if ch_words > hi else (t["accent"] if ch_words > cap else ("#a6e3a1" if ch_words >= lo else t["text"]))
+                if ch_words > hi:
+                    over_pct = int(round(((ch_words - cap) / float(max(1, cap))) * 100))
+                    st_txt = f"Story: {ch_words:,}/{cap:,}w (+{over_pct}% over cap — trim when editing)"
+                else:
+                    st_txt = f"Story: {ch_words:,}/{cap:,}w [Safe: {lo:,}–{hi:,}]"
+                self._set_compact_bottom_stats(f"{st_txt}  |  {today_short}", [st_txt, *common_details], col)
+            else:
+                self._set_compact_bottom_stats(today_short, common_details, t["text"])
+        elif self.app_mode == "campaign":
+            details = [f"Session: {ch_words:,}w  •  Campaign: {s['book_total']:,}w", *common_details]
+            self._set_compact_bottom_stats(today_short, details, t["text"])
+        elif self.app_mode == "journal":
+            st = self._get_app_streak_stats()
+            month_days = st.get("days_written_this_month", 0)
+            details = [f"Streak: {st['current_streak']}d ({month_days}d this month)", *common_details]
+            self._set_compact_bottom_stats(today_short, details, t["text"])
+        elif self.app_mode == "screenplay":
+            sc_mins = round(ch_words / 220.0, 1)
+            tot_mins = int(round(s["book_total"] / 220.0))
+            details = [f"Scene: ~{sc_mins:.1f} min  •  Script: ~{tot_mins} min", *common_details]
+            self._set_compact_bottom_stats(today_short, details, t["text"])
         elif self.app_mode == "poetry":
             raw_txt = self.editor.toPlainText() if self.current_rel_path else ""
             lines_c = sum(1 for ln in raw_txt.splitlines() if ln.strip())
             stanzas = len([b for b in re.split(r"\n\s*\n", raw_txt.strip()) if b.strip()]) if raw_txt.strip() else 0
             syls = estimate_syllables(raw_txt)
-            self.stats_label.setStyleSheet(f"font-weight: bold; color: {t['text']}; padding: 4px 8px;")
-            self.stats_label.setText(f"Poem: {ch_words:,}w  |  Lines: {lines_c}  |  Stanzas: {stanzas}  |  ~{syls} syl{time_str}{tag}")
+            details = [f"Lines: {lines_c}  •  Stanzas: {stanzas}  •  ~{syls} syl", *common_details]
+            self._set_compact_bottom_stats(today_short, details, t["text"])
         elif self.app_mode == "blog":
             raw_txt = self.editor.toPlainText() if self.current_rel_path else ""
             rt = format_reading_time(ch_words) or "< 1 min read"
             grade = flesch_kincaid_grade(raw_txt)
-            self.stats_label.setStyleSheet(f"font-weight: bold; color: {t['text']}; padding: 4px 8px;")
-            self.stats_label.setText(f"Post: {ch_words:,}w ({rt} • Grade {grade:.1f})  |  Today: {s['today_words']:,}w{time_str}{tag}")
+            details = [f"Post: {rt}  •  Grade {grade:.1f}", *common_details]
+            self._set_compact_bottom_stats(today_short, details, t["text"])
         elif self.app_mode == "wiki":
             bl = count_backlinks(self.tracker.root_folder, self.current_rel_path) if self.current_rel_path else 0
             pages = len(self.tracker.data.get("file_totals", {}))
-            self.stats_label.setStyleSheet(f"font-weight: bold; color: {t['text']}; padding: 4px 8px;")
-            self.stats_label.setText(f"Page: {ch_words:,}w  |  Backlinks: {bl}  |  Vault: {pages} pages" + (f"  |  Saved {self.last_saved_str}" if self.last_saved_str else ""))
+            details = [f"Backlinks: {bl}  •  Vault: {pages} pages", *common_details]
+            self._set_compact_bottom_stats(today_short, details, t["text"])
         elif self.app_mode == "narrative":
             ns = count_narrative_stats(self.editor.toPlainText() if self.current_rel_path else "")
-            self.stats_label.setStyleSheet(f"font-weight: bold; color: {t['text']}; padding: 4px 8px;")
-            self.stats_label.setText(f"Node: {ch_words:,}w  |  Choices: {ns['choices']}  |  Dialogue: {ns['dialogue_lines']} lines{time_str}{tag}")
+            details = [f"Choices: {ns['choices']}  •  Dialogue: {ns['dialogue_lines']} lines", *common_details]
+            self._set_compact_bottom_stats(today_short, details, t["text"])
         else:
-            self.stats_label.setStyleSheet(f"font-weight: bold; color: {t['text']}; padding: 4px 8px;")
-            self.stats_label.setText(f"Ch: {ch_words:,}  |  Book: {s['book_total']:,}/{s['book_goal']:,}  |  Today: {s['today_words']:,}/{s['daily_goal']:,}{time_str}  |  Week: {s['week_words']:,}/{s['weekly_goal']:,}{pace}{tag}" + (f"  |  Saved {self.last_saved_str}" if self.last_saved_str else ""))
+            self._set_compact_bottom_stats(today_short, common_details, t["text"])
 
     def create_new_chapter(self, default_folder=None):
         if not self.tracker:
@@ -4502,22 +4486,16 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
         if not shutil.which("rclone"):
             QMessageBox.warning(self, "rclone Not Found", "rclone is not installed.")
             return
-        self.backup_btn.setEnabled(False)
-        self.backup_btn.setText("Reconnecting...")
         self.stats_label.setText(f"Reconnecting {remote_name} in your browser...")
         self._reconnect_worker = RcloneReconnectWorker(remote_name)
 
         def _on_ok(rname):
-            self.backup_btn.setEnabled(True)
-            self.backup_btn.setText("Backup Now")
             self.refresh_bottom_bar()
             self.show_toast(f"Reconnected {rname}", duration_ms=4000)
             if retry_backup:
                 self.run_cloud_backup(silent=False)
 
         def _on_fail(err):
-            self.backup_btn.setEnabled(True)
-            self.backup_btn.setText("Backup Now")
             self.refresh_bottom_bar()
             QMessageBox.warning(
                 self,
@@ -4589,8 +4567,6 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
                 return
         self.save_current_chapter()
         self.save_notes()
-        self.backup_btn.setEnabled(False)
-        self.backup_btn.setText("Backing up...")
         self.stats_label.setText("Backing up to cloud & syncing dictionary...")
         self.tracker.flush_time()
         worker = self.backup_worker = CloudBackupWorker(self.tracker.root_folder, target, wordlog=self.tracker.data)
@@ -4610,8 +4586,6 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
             if self._closing:
                 return  # closeEvent merges the results itself
             self._apply_backup_results(worker)
-            self.backup_btn.setEnabled(True)
-            self.backup_btn.setText("Backup Now")
             if self.tracker:
                 self.reload_tree()
             self.refresh_bottom_bar()
@@ -4622,8 +4596,6 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
             if self._closing:
                 return
             self._apply_backup_results(worker)
-            self.backup_btn.setEnabled(True)
-            self.backup_btn.setText("Backup Now")
             self.refresh_bottom_bar()
             rname = extract_rclone_remote_name(target)
             if is_rclone_auth_error(err) and rname:
@@ -4850,7 +4822,8 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
         menu.exec(self.editor.mapToGlobal(pos))
 
     def toggle_spellcheck(self, checked):
-        self.highlighter.enabled = checked
+        self.spellcheck_enabled = bool(checked)
+        self.highlighter.enabled = self.spellcheck_enabled
         self.highlighter.rehighlight()
 
     def _jump_to_current_line(self, line_no):
@@ -5281,7 +5254,7 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
             ("Toggle Reading / Preview Mode", "Command", lambda: self.read_mode_act.trigger()),
             ("Toggle Corkboard / Synopsis Cards", "Command", lambda: self.corkboard_act.trigger()),
             ("Toggle Continuous Multi-File View (Scrivenings)", "Command", lambda: self.continuous_act.trigger()),
-            ("Toggle Inline Image Previews", "Command", lambda: self.act_show_inline_images.trigger()),
+            ("Toggle Inline Image Previews", "Command", lambda: self.toggle_inline_images(not self.show_inline_images)),
             ("Insert Markdown Table...", "Command", self.insert_markdown_table),
             ("Insert Image File...", "Command", self.insert_local_image),
             ("Insert Footnote ([^1])", "Command", self.insert_footnote),
@@ -5290,6 +5263,20 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
             *(
                 [("Sardinia 1347 Interactive Story Map...", "Command", self.open_sardinia_map)]
                 if not IS_PUBLIC
+                else []
+            ),
+            *(
+                [(f"Panel Layout: {lbl}", "Command", lambda pk=k: self.apply_panel_layout_preset(pk)) for k, lbl, _l in PANEL_LAYOUT_PRESETS]
+            ),
+            *(
+                [(f"Reading Width: {lbl}", "Command", lambda px=w_px: self.set_editor_max_width(px)) for lbl, w_px in (("Narrow (640px)", 640), ("Standard (760px)", 760), ("Wide (920px)", 920), ("Full (1120px)", 1120))]
+            ),
+            *(
+                [(f"Theme: {tn}", "Command", lambda n=tn: self.apply_theme(n)) for tn in THEMES]
+            ),
+            *(
+                [("Toggle Sardinia Map in Companion Window", "Command", lambda: self.toggle_sardinia_map_companion(not self._map_in_companion))]
+                if _HAS_SARDINIA_MAP
                 else []
             ),
             ("Swap Left & Right Panels", "Command", self.swap_side_panels),
@@ -5311,10 +5298,16 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
             ("Find & Replace Across Book...", "Command", self.open_find_replace),
             ("Rename Current Document...", "Command", self.rename_current_item),
             ("Duplicate Current Document", "Command", lambda: self.duplicate_item_by_rel(self.current_rel_path) if self.current_rel_path else None),
-            ("Toggle Typewriter Scrolling", "Command", lambda: self.typewriter_act.trigger()),
-            ("Toggle Calm Focus Bar", "Command", lambda: self.calm_focus_bar_act.trigger()),
-            ("Toggle Delayed Spellcheck", "Command", lambda: self.delayed_spell_act.trigger()),
-            ("Toggle Smart Punctuation", "Command", lambda: self.smart_punct_act.trigger()),
+            ("Toggle Typewriter Scrolling", "Command", lambda: self.toggle_typewriter_mode(not self.typewriter_mode)),
+            ("Toggle Dim Inactive Paragraphs", "Command", lambda: self.toggle_dim_paragraphs(not self.dim_paragraphs)),
+            ("Toggle Calm Focus Bar", "Command", lambda: self.toggle_calm_focus_bar(not self.calm_focus_bar)),
+            ("Toggle Delayed Spellcheck", "Command", lambda: self.toggle_delayed_spellcheck(not self.delayed_spellcheck)),
+            ("Toggle Prompt Next Step on Switch / Close", "Command", lambda: self.toggle_prompt_breadcrumb_on_close(not self.prompt_breadcrumb_on_close)),
+            ("Toggle Live Spellcheck Underlines", "Command", lambda: self.toggle_spellcheck(not self.spellcheck_enabled)),
+            ("Toggle Smart Punctuation", "Command", lambda: self.toggle_smart_punctuation(not self.smart_punctuation)),
+            ("Toggle Auto-Fix Apostrophes & Capitalisation", "Command", lambda: self.toggle_auto_minor_correct(not self.auto_minor_correct)),
+            ("Toggle Auto-Check for Updates on Launch", "Command", lambda: self.toggle_auto_check_updates(not self.auto_check_updates)),
+            ("Pause / Resume Activity Timer", "Command", self.toggle_pause),
             ("Zoom In Editor", "Command", lambda: self.zoom_editor(1)),
             ("Zoom Out Editor", "Command", lambda: self.zoom_editor(-1)),
             ("Reset Editor Zoom", "Command", self.reset_editor_zoom),
@@ -5693,20 +5686,31 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
             self.editor_stack.setMaximumWidth(self.editor_max_width)
             self.preview_browser.setMinimumWidth(min(220, self.editor_max_width))
             self.preview_browser.setMaximumWidth(self.editor_max_width)
-        self.toggle_spell_act.setChecked(vals["spellcheck"])
         self.toggle_spellcheck(vals["spellcheck"])
+        self.delayed_spellcheck = bool(vals["delayed_spellcheck"])
+        if hasattr(self, "highlighter"):
+            self.highlighter.delayed_mode = self.delayed_spellcheck
+            self.highlighter.active_block_num = (
+                self.editor.textCursor().blockNumber() if self.delayed_spellcheck else -1
+            )
+        self.show_inline_images = bool(vals["show_inline_images"])
+        if hasattr(self, "editor") and hasattr(self.editor, "set_inline_images_enabled"):
+            self.editor.set_inline_images_enabled(self.show_inline_images)
         self.smart_punctuation = vals["smart_punctuation"]
-        self.smart_punct_act.setChecked(self.smart_punctuation)
         self.auto_minor_correct = vals["auto_minor_correct"]
-        self.auto_minor_correct_act.setChecked(self.auto_minor_correct)
         self.auto_check_updates = vals["auto_check_updates"]
-        self.act_auto_updates.setChecked(self.auto_check_updates)
         self.format_bar_items = dict(DEFAULT_FORMAT_BAR_ITEMS)
         self.format_bar_items.update(vals["format_bar_items"])
         self._apply_format_bar_visibility()
         self.set_format_bar_minimized(vals["format_bar_minimized"], save=False)
         self.typewriter_mode = vals["typewriter_mode"]
-        self.typewriter_act.setChecked(self.typewriter_mode)
+        self._update_typewriter_margins()
+        self.dim_paragraphs = bool(vals["dim_paragraphs"])
+        self._apply_paragraph_dimming()
+        self.calm_focus_bar = bool(vals["calm_focus_bar"])
+        self.prompt_breadcrumb_on_close = bool(vals["prompt_breadcrumb_on_close"])
+        if vals.get("active_focus_preset"):
+            self.active_focus_preset = vals["active_focus_preset"]
         self.autosave_idle_seconds = vals["autosave_idle_seconds"]
         self.autosave_interval_seconds = vals["autosave_interval_seconds"]
         self.idle_timeout_seconds = vals["idle_timeout_seconds"]
@@ -5738,16 +5742,23 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
         self.apply_theme(vals["theme"], save_pref=False)
         self._apply_panel_layout(save=False)
         self._sync_all_block_alignments()
+        self.refresh_bottom_bar()
         save_cfg({
             "theme": self.current_theme,
             "book_paragraph_style": self.book_paragraph_style,
             "editor_max_width": self.editor_max_width,
+            "show_inline_images": self.show_inline_images,
+            "delayed_spellcheck": self.delayed_spellcheck,
             "smart_punctuation": self.smart_punctuation,
             "auto_minor_correct": self.auto_minor_correct,
             "auto_check_updates": self.auto_check_updates,
             "format_bar_minimized": self.format_bar_minimized,
             "format_bar_items": self.format_bar_items,
             "typewriter_mode": self.typewriter_mode,
+            "dim_paragraphs": self.dim_paragraphs,
+            "calm_focus_bar": self.calm_focus_bar,
+            "prompt_breadcrumb_on_close": self.prompt_breadcrumb_on_close,
+            "active_focus_preset": self.active_focus_preset,
             "autosave_idle_seconds": self.autosave_idle_seconds,
             "autosave_interval_seconds": self.autosave_interval_seconds,
             "idle_timeout_seconds": self.idle_timeout_seconds,
@@ -6487,6 +6498,10 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
 
 
     def eventFilter(self, obj, event):
+        if obj is getattr(self, "stats_label", None) and event.type() == QEvent.MouseButtonRelease:
+            if event.button() == Qt.LeftButton:
+                self._show_bottom_stats_menu()
+                return True
         if hasattr(self, "format_bar_host") and obj in (self.format_bar_host, getattr(self, "format_bar_strip", None)):
             if event.type() == QEvent.Enter:
                 self._fmt_hover_hide_timer.stop()

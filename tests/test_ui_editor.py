@@ -110,28 +110,26 @@ class TestUIEditor(QuireWindowTestCase):
             self.assertEqual(win.splitter.indexOf(win.notes_box), 2)
 
             # Responsive progressive-collapse across all panels
-            win._update_responsive_panels(left_w=170, center_w=480, notes_w=200, win_w=600)
+            win._update_responsive_panels(left_w=170, center_w=440, notes_w=200, win_w=600)
             self.assertTrue(win.tree.isColumnHidden(2))
             self.assertTrue(win.tree.isColumnHidden(1))
             self.assertTrue(win.up_btn.isHidden())
             self.assertTrue(win.status_btn.isHidden())
-            self.assertTrue(win.split_btn.isHidden())
             self.assertTrue(win.styles_cfg_btn.isHidden())
             self.assertTrue(win.align_btns["left"].isHidden())
             self.assertFalse(win.style_btns["title"].isHidden())
             self.assertTrue(win.notes_hdr.isHidden())
             self.assertEqual(win.reopen_tabs_btn.text(), "+")
             self.assertTrue(win.apa_sort_btn.isHidden())
-            self.assertTrue(win.pause_btn.isHidden())
-            self.assertTrue(win.backup_btn.isHidden())
             self.assertFalse(win.sprint_btn.isHidden())
 
             win._update_responsive_panels(left_w=320, center_w=900, notes_w=340, win_w=1400)
             self.assertFalse(win.tree.isColumnHidden(2))
             self.assertFalse(win.split_btn.isHidden())
-            self.assertFalse(win.align_btns["left"].isHidden())
+            # Alignment stays hidden by default unless enabled in Preferences > Format Bar
+            self.assertTrue(win.align_btns["left"].isHidden())
             self.assertEqual(win.reopen_tabs_btn.text(), "+ Tabs")
-            self.assertFalse(win.pause_btn.isHidden())
+            self.assertFalse(win.styles_cfg_btn.isHidden())
 
             # Responsive TimelineWidget & inline header editing (works with inspector hidden)
             tl_r = timeline_view.TimelineWidget(None, td, chapters=["Arc 1/ch1.md"])

@@ -17,8 +17,9 @@ class TestUIModes(QuireWindowTestCase):
             self.assertEqual(win.world_tabs.tabText(0), "NPCs")
             win._open_chapter_rel("Arc 1/Session 1.md")
             self.assertEqual(win.tracker.get_status("Arc 1/Session 1.md"), "Prepping")
-            self.assertIn("Session:", win.stats_label.text())
-            self.assertIn("Campaign:", win.stats_label.text())
+            self.assertIn("Today:", win.stats_label.text())
+            self.assertIn("Session:", win.stats_label.toolTip())
+            self.assertIn("Campaign:", win.stats_label.toolTip())
             self.assertNotIn("/100,000", win.stats_label.text())
             # Campaign toolkit, strip, GM secret export stripping, wiki-links, image viewer & random tables
             self.assertFalse(win.campaign_strip.isHidden())
@@ -101,7 +102,8 @@ class TestUIModes(QuireWindowTestCase):
             self.assertEqual(win.current_rel_path, expected_rel)
             self.assertTrue(os.path.isfile(os.path.join(jour_dir, expected_rel)))
             self.assertEqual(win.tracker.get_status(expected_rel), "Reflection")
-            self.assertIn("Streak:", win.stats_label.text())
+            self.assertIn("Today:", win.stats_label.text())
+            self.assertIn("Streak:", win.stats_label.toolTip())
 
             # Verify all 11 modes have guides, SVG icons, metrics helpers & clean switching
             import modes as _modes
@@ -722,12 +724,10 @@ class TestUIModes(QuireWindowTestCase):
                 win.switch_mode(non_tl_mode)
                 self.assertTrue(win.timeline_pane_btn.isHidden(), f"timeline_pane_btn should hide in {non_tl_mode}")
                 self.assertFalse(win.act_timeline.isVisible(), f"act_timeline should hide in {non_tl_mode}")
-                self.assertFalse(win.tl_pos_menu.menuAction().isVisible(), f"tl_pos_menu should hide in {non_tl_mode}")
             for tl_mode in ("book", "campaign", "narrative"):
                 win.switch_mode(tl_mode)
                 self.assertFalse(win.timeline_pane_btn.isHidden(), f"timeline_pane_btn should show in {tl_mode}")
                 self.assertTrue(win.act_timeline.isVisible(), f"act_timeline should show in {tl_mode}")
-                self.assertTrue(win.tl_pos_menu.menuAction().isVisible(), f"tl_pos_menu should show in {tl_mode}")
 
             # 3. Wiki Edit Mode baseline before entering Reading / Browse Mode
             win.switch_mode("wiki")
