@@ -5,6 +5,12 @@
 ## [Unreleased]
 
 ### Major Changes
+
+### Minor Changes
+
+## [2.5.0] — 2027-01-02
+
+### Major Changes
 - **Automatic daily snapshots (`studio_tools.py`, `main.py`, `continuous_view.py`):** Before a chapter's first saved edit on a given day, Quire saves one automatic snapshot of the pre-edit text (in both the single-file editor and Continuous View). Snapshots of locked files stay encrypted. Up to 14 automatic snapshots are kept per chapter, and manual or pre-action snapshots are never deleted.
 - **Finish-date goal (`tracker.py`, `dialogs.py`, `main.py`):** Added an optional **Target Finish Date** picker in **Word Goals & Schedule** (`Ctrl+G`) that shows how many words you need per writing day based on your weekly writing schedule. The pace appears in the Goals dialog, bottom stats tooltip and popup menu, and **Detailed Progress Report**.
 - **Split and merge chapters (`main.py`, `project_tree.py`):** Added **Split Chapter at Cursor...** and **Merge with Next Chapter...** to **Project > New / Manage**, the chapter tree right-click menu, and the Command Palette. Both save snapshots first, keep locked files encrypted (if either merged chapter is locked, the merged result stays locked), carry over chapter notes, synopses, stages, and chapter order, avoid inflating today's word count on split, and move the merged second chapter to `.trash/`.
