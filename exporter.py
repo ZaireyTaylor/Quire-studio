@@ -38,6 +38,10 @@ DEFAULT_EXPORT_PRESETS = {
         "scope": "book", "fmt": ".docx", "page_size": "A5 (Paperback)",
         "academic": False, "headings": True, "breaks": True,
     },
+    "Standard Manuscript (Word .docx)": {
+        "scope": "book", "fmt": ".docx", "page_size": "A4 (Standard)",
+        "academic": False, "manuscript": True, "headings": True, "breaks": True,
+    },
     "Combined Markdown (.md)": {
         "scope": "book", "fmt": ".md", "page_size": "A5 (Paperback)",
         "academic": False, "headings": True, "breaks": False,
@@ -58,6 +62,182 @@ PAGE_SIZES = {
     "A4 (Standard)": QPageSize(QPageSize.A4),
     "US Trade (6x9 in)": QPageSize(QSizeF(152.4, 228.6), QPageSize.Millimeter),
 }
+
+def _build_manuscript_reference(pandoc_bin, out_path, header_text=""):
+    """Create a Standard Manuscript Format .docx reference template for Pandoc.
+
+    US Letter, 1-inch margins, 12pt Times New Roman black, double-spaced, left-aligned,
+    0.5-inch first-line indent, centered chapter headings, and a right-aligned running
+    header with page number starting on page 2.
+    """
+    from xml.sax.saxutils import escape as xml_escape
+
+    res = subprocess.run([pandoc_bin, "--print-default-data-file", "reference.docx"], capture_output=True, **subprocess_kwargs())
+    if res.returncode != 0 or not res.stdout:
+        return False
+
+    hdr_xml_body = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        '<w:p><w:pPr><w:jc w:val="right"/><w:spacing w:before="0" w:after="0"/></w:pPr>'
+    )
+    safe_hdr = xml_escape((header_text or "").strip())
+    if safe_hdr:
+        hdr_xml_body += (
+            '<w:r><w:rPr>'
+            '<w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:cs="Times New Roman"/>'
+            '<w:color w:val="000000"/><w:sz w:val="24"/><w:szCs w:val="24"/>'
+            f'</w:rPr><w:t xml:space="preserve">{safe_hdr} / </w:t></w:r>'
+        )
+    hdr_xml_body += (
+        '<w:fldSimple w:instr="PAGE"><w:r><w:rPr>'
+        '<w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:cs="Times New Roman"/>'
+        '<w:color w:val="000000"/><w:sz w:val="24"/><w:szCs w:val="24"/>'
+        '</w:rPr><w:t>1</w:t></w:r></w:fldSimple>'
+        '</w:p></w:hdr>'
+    )
+
+    tnr_rpr = (
+        '<w:rPr>'
+        '<w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:cs="Times New Roman"/>'
+        '<w:color w:val="000000"/>'
+        '<w:sz w:val="24"/><w:szCs w:val="24"/>'
+        '</w:rPr>'
+    )
+
+    def _replace_style_block(styles_xml, style_id, new_ppr, new_rpr=None):
+        pat = re.compile(
+            rf'(<w:style\b[^>]*w:styleId="{re.escape(style_id)}"[^>]*>)(.*?)(</w:style>)',
+            re.DOTALL,
+        )
+        m = pat.search(styles_xml)
+        if not m:
+            return styles_xml
+        inner = m.group(2)
+        if re.search(r"<w:pPr\b.*?</w:pPr>", inner, re.DOTALL):
+            inner = re.sub(r"<w:pPr\b.*?</w:pPr>", new_ppr, inner, count=1, flags=re.DOTALL)
+        else:
+            inner += new_ppr
+        if new_rpr is not None:
+            if re.search(r"<w:rPr\b.*?</w:rPr>", inner, re.DOTALL):
+                inner = re.sub(r"<w:rPr\b.*?</w:rPr>", new_rpr, inner, count=1, flags=re.DOTALL)
+            else:
+                inner += new_rpr
+        return styles_xml[:m.start()] + m.group(1) + inner + m.group(3) + styles_xml[m.end():]
+
+    rid = "rIdQuireMsHdr"
+    with zipfile.ZipFile(io.BytesIO(res.stdout), "r") as zin, zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as zout:
+        has_hdr = False
+        for item in zin.infolist():
+            data = zin.read(item.filename)
+            if item.filename == "word/styles.xml":
+                xml = data.decode("utf-8")
+                xml = re.sub(
+                    r"<w:rFonts\b[^>]*/>",
+                    '<w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:cs="Times New Roman"/>',
+                    xml,
+                    count=1,
+                )
+                xml = xml.replace('<w:spacing w:after="200" />', '<w:spacing w:before="0" w:after="0" w:line="480" w:lineRule="auto" />')
+                xml = xml.replace('w:val="en-US"', 'w:val="en-NZ"')
+                xml = _replace_style_block(
+                    xml, "Normal",
+                    '<w:pPr><w:spacing w:before="0" w:after="0" w:line="480" w:lineRule="auto"/><w:jc w:val="left"/></w:pPr>',
+                    tnr_rpr,
+                )
+                xml = _replace_style_block(
+                    xml, "BodyText",
+                    '<w:pPr><w:spacing w:before="0" w:after="0" w:line="480" w:lineRule="auto"/><w:ind w:firstLine="720"/><w:jc w:val="left"/></w:pPr>',
+                    tnr_rpr,
+                )
+                xml = _replace_style_block(
+                    xml, "FirstParagraph",
+                    '<w:pPr><w:spacing w:before="0" w:after="0" w:line="480" w:lineRule="auto"/><w:ind w:firstLine="0"/><w:jc w:val="left"/></w:pPr>',
+                    tnr_rpr,
+                )
+                heading_ppr = (
+                    '<w:pPr><w:keepNext/><w:keepLines/>'
+                    '<w:spacing w:before="2880" w:after="480" w:line="480" w:lineRule="auto"/>'
+                    '<w:jc w:val="center"/><w:outlineLvl w:val="0"/></w:pPr>'
+                )
+                xml = _replace_style_block(xml, "Heading1", heading_ppr, tnr_rpr)
+                xml = _replace_style_block(xml, "Heading2", heading_ppr, tnr_rpr)
+                data = xml.encode("utf-8")
+            elif item.filename == "word/document.xml":
+                xml = data.decode("utf-8")
+                sect_xml = (
+                    "<w:sectPr>"
+                    f'<w:headerReference w:type="default" r:id="{rid}"/>'
+                    '<w:pgSz w:w="12240" w:h="15840"/>'
+                    '<w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/>'
+                    "<w:titlePg/>"
+                    "</w:sectPr>"
+                )
+                if re.search(r"<w:sectPr\b.*?</w:sectPr>", xml, re.DOTALL):
+                    xml = re.sub(r"<w:sectPr\b.*?</w:sectPr>", sect_xml, xml, count=1, flags=re.DOTALL)
+                else:
+                    xml = xml.replace("</w:body>", sect_xml + "</w:body>", 1)
+                data = xml.encode("utf-8")
+            elif item.filename == "word/_rels/document.xml.rels":
+                xml = data.decode("utf-8")
+                if rid not in xml:
+                    rel = (
+                        f'<Relationship Id="{rid}" '
+                        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" '
+                        'Target="header_quire.xml"/>'
+                    )
+                    xml = xml.replace("</Relationships>", rel + "</Relationships>", 1)
+                data = xml.encode("utf-8")
+            elif item.filename == "[Content_Types].xml":
+                xml = data.decode("utf-8")
+                if "/word/header_quire.xml" not in xml:
+                    ov = (
+                        '<Override PartName="/word/header_quire.xml" '
+                        'ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"/>'
+                    )
+                    xml = xml.replace("</Types>", ov + "</Types>", 1)
+                data = xml.encode("utf-8")
+            elif item.filename == "word/header_quire.xml":
+                has_hdr = True
+                data = hdr_xml_body.encode("utf-8")
+            zout.writestr(item, data)
+        if not has_hdr:
+            zout.writestr("word/header_quire.xml", hdr_xml_body.encode("utf-8"))
+    return True
+
+
+def _build_manuscript_title_page(title, word_count, manuscript_meta, nl):
+    m = manuscript_meta or {}
+    author = (m.get("author") or "").strip()
+    contact = (m.get("contact") or "").strip()
+    rounded = int(round(word_count / 100.0) * 100) if word_count >= 100 else int(word_count)
+    lines = []
+    if author:
+        lines.append(author)
+    if contact:
+        for ln in contact.splitlines():
+            if ln.strip():
+                lines.append(ln.strip())
+    lines.append(f"About {rounded:,} words")
+    lines.append("")
+    lines.append(f"# {title}")
+    if author:
+        lines.append("")
+        lines.append(f"by {author}")
+    return nl.join(lines)
+
+
+def _normalize_manuscript_scene_breaks(md_text):
+    out = []
+    for ln in (md_text or "").splitlines():
+        if ln.strip() in ("---", "***", "* * *", "— — —"):
+            out.append("```{=openxml}")
+            out.append('<w:p><w:pPr><w:jc w:val="center"/><w:spacing w:before="240" w:after="240" w:line="480" w:lineRule="auto"/></w:pPr><w:r><w:t>#</w:t></w:r></w:p>')
+            out.append("```")
+        else:
+            out.append(ln)
+    return "\n".join(out)
+
 
 def _build_academic_reference(pandoc_bin, ext, out_path):
     """Create a minimal double-spaced 12pt en-NZ reference doc from Pandoc's built-in template."""
@@ -447,6 +627,7 @@ def print_document(parent, md_text, page_size_name="A4 (Standard)", academic_sty
 def export_markdown_to_doc(
     md_text, output_path, page_size_name="A5 (Paperback)", academic_style=False,
     text_styles=None, book_paragraph_style="gap", epub_cover_path=None, reference_doc_path=None,
+    manuscript_style=False, manuscript_header="",
 ):
     low = output_path.lower()
     if low.endswith(".pdf"):
@@ -473,6 +654,11 @@ def export_markdown_to_doc(
             if low.endswith(".docx") or low.endswith(".odt"):
                 if reference_doc_path and os.path.isfile(reference_doc_path):
                     cmd.extend(["--reference-doc", reference_doc_path])
+                elif manuscript_style and low.endswith(".docx"):
+                    with tempfile.NamedTemporaryFile(suffix=".docx", delete=False) as rtmp:
+                        ref_path = rtmp.name
+                    if _build_manuscript_reference(pandoc_bin, ref_path, header_text=manuscript_header):
+                        cmd.extend(["--reference-doc", ref_path])
                 elif academic_style:
                     ext = ".docx" if low.endswith(".docx") else ".odt"
                     with tempfile.NamedTemporaryFile(suffix=ext, delete=False) as rtmp:
@@ -571,7 +757,7 @@ def _collect_md_sections(root_folder, base_dir, ignored, include_headings, acade
             sections.append("".join(chunk))
     return sections, total_words
 
-def compile_export_markdown(root_folder, scope="book", arc_name="", chapter_rel="", page_breaks=True, include_headings=True, academic_style=False, references_text="", massey_meta=None, strip_gm=False):
+def compile_export_markdown(root_folder, scope="book", arc_name="", chapter_rel="", page_breaks=True, include_headings=True, academic_style=False, references_text="", massey_meta=None, strip_gm=False, manuscript_style=False, manuscript_meta=None):
     nl = chr(10)
     ignored = _get_ignored(root_folder)
     sep = (nl + nl + PB + nl + nl) if page_breaks else (nl + nl + "---" + nl + nl)
@@ -587,23 +773,40 @@ def compile_export_markdown(root_folder, scope="book", arc_name="", chapter_rel=
         if strip_gm:
             raw_body = strip_gm_blocks(raw_body)
         body = strip_inline_markers(raw_body).strip()
+        if manuscript_style:
+            body = _normalize_manuscript_scene_breaks(body)
         body = _absolute_image_links(body, os.path.dirname(full_p), root_folder)
         total_words = count_words(body, exclude_references=academic_style, exclude_cover=academic_style)
-        heading = ((f"# {title}" if academic_style else f"## {title}") + nl + nl) if include_headings else ""
+        heading = ((f"# {title}" if (academic_style or manuscript_style) else f"## {title}") + nl + nl) if include_headings else ""
         sections.append(heading + body)
         cover_title = title
     elif scope == "arc" and arc_name:
         arc_dir = os.path.join(root_folder, arc_name)
         sections, total_words = _collect_md_sections(root_folder, arc_dir, ignored, include_headings, academic_style, nl, strip_gm=strip_gm)
+        if manuscript_style:
+            sections = [_normalize_manuscript_scene_breaks(s) for s in sections]
         cover_title = arc_name
     else:
         sections, total_words = _collect_md_sections(root_folder, root_folder, ignored, include_headings, academic_style, nl, strip_gm=strip_gm)
+        if manuscript_style:
+            sections = [_normalize_manuscript_scene_breaks(s) for s in sections]
         cover_title = os.path.basename(os.path.abspath(root_folder))
-        if include_headings and sections and not academic_style:
+        if include_headings and sections and not academic_style and not manuscript_style:
             sections[0] = f"# {cover_title}" + nl + nl + sections[0]
 
     body_md = sep.join(sections)
     parts = []
+    if manuscript_style:
+        parts.append(_build_manuscript_title_page(cover_title, total_words, manuscript_meta, nl))
+        parts.append(nl + nl + PB + nl + nl)
+        parts.append(body_md)
+        parts.append(
+            nl + nl
+            + "```{=openxml}" + nl
+            + '<w:p><w:pPr><w:jc w:val="center"/><w:spacing w:before="480" w:after="0" w:line="480" w:lineRule="auto"/></w:pPr><w:r><w:t># # #</w:t></w:r></w:p>' + nl
+            + "```"
+        )
+        return "".join(parts)
     if academic_style and massey_meta:
         parts.append(_build_massey_cover(cover_title, total_words, massey_meta, nl))
         parts.append(nl + nl + PB + nl + nl)
@@ -612,21 +815,38 @@ def compile_export_markdown(root_folder, scope="book", arc_name="", chapter_rel=
         parts.append(nl + nl + PB + nl + nl + "## References" + nl + nl + references_text.strip())
     return "".join(parts)
 
+
+def _format_manuscript_header(root_folder, manuscript_meta=None):
+    m = manuscript_meta or {}
+    author = (m.get("author") or "").strip()
+    surname = author.split()[-1] if author else ""
+    short_title = (m.get("short_title") or "").strip()
+    if not short_title:
+        short_title = os.path.basename(os.path.abspath(root_folder)).upper()
+    if surname:
+        return f"{surname.upper()} / {short_title.upper()}"
+    return short_title.upper()
+
+
 def export_custom(
     root_folder, output_path, scope="book", arc_name="", chapter_rel="",
     page_size_name="A5 (Paperback)", page_breaks=True, include_headings=True,
     academic_style=False, references_text="", massey_meta=None, text_styles=None,
     book_paragraph_style="gap", strip_gm=False, epub_cover_path=None, reference_doc_path=None,
+    manuscript_style=False, manuscript_meta=None,
 ):
     md_text = compile_export_markdown(
         root_folder, scope=scope, arc_name=arc_name, chapter_rel=chapter_rel,
         page_breaks=page_breaks, include_headings=include_headings,
-        academic_style=academic_style, references_text=references_text, massey_meta=massey_meta, strip_gm=strip_gm,
+        academic_style=academic_style, references_text=references_text, massey_meta=massey_meta,
+        strip_gm=strip_gm, manuscript_style=manuscript_style, manuscript_meta=manuscript_meta,
     )
+    ms_header = _format_manuscript_header(root_folder, manuscript_meta) if manuscript_style else ""
     export_markdown_to_doc(
         md_text, output_path, page_size_name, academic_style,
         text_styles=text_styles, book_paragraph_style=book_paragraph_style,
         epub_cover_path=epub_cover_path, reference_doc_path=reference_doc_path,
+        manuscript_style=manuscript_style, manuscript_header=ms_header,
     )
 
 IMPORTABLE_EXTS = {

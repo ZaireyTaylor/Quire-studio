@@ -219,6 +219,7 @@ class ProjectTracker:
         d.setdefault("weekly_goal", 2500)
         d.setdefault("book_goal", 100000)
         d.setdefault("writing_days_per_week", 5)
+        d.setdefault("finish_date", "")
         d.setdefault("daily_time_goal_minutes", 45)
         d.setdefault("file_totals", {})
         d.setdefault("file_statuses", {})
@@ -630,13 +631,51 @@ class ProjectTracker:
             return True
         return False
 
-    def set_goals(self, daily, weekly, book=100000, writing_days=None):
+    def set_goals(self, daily, weekly, book=100000, writing_days=None, finish_date=None):
         self.data["daily_goal"] = daily
         self.data["weekly_goal"] = weekly
         self.data["book_goal"] = book
         if writing_days is not None:
             self.data["writing_days_per_week"] = max(1, min(7, int(writing_days)))
+        if finish_date is not None:
+            self.data["finish_date"] = str(finish_date).strip()
         self.save()
+
+    def get_finish_date_pace(self, current_book_total=None, today=None):
+        """Calculate words needed per writing day to hit the project goal by `finish_date`."""
+        d_str = str(self.data.get("finish_date", "") or "").strip()
+        if not d_str:
+            return None
+        try:
+            target = datetime.date.fromisoformat(d_str)
+        except ValueError:
+            return None
+        today = today or datetime.date.today()
+        if current_book_total is None:
+            ignored = set(self.data.get("ignored_files", []))
+            current_book_total = sum(
+                w for p, w in self.data.get("file_totals", {}).items()
+                if p not in ignored and not self.is_lecture_note(p)
+            )
+        book_goal = int(self.data.get("book_goal", 0) or 0)
+        words_remaining = max(0, book_goal - int(current_book_total or 0))
+        days_left = (target - today).days
+        writing_days = max(1, min(7, int(self.data.get("writing_days_per_week", 5))))
+        writing_days_left = max(1, int(round(days_left * writing_days / 7.0))) if days_left > 0 else 0
+        if words_remaining == 0:
+            wpwd = 0
+        elif writing_days_left <= 0:
+            wpwd = words_remaining
+        else:
+            wpwd = (words_remaining + writing_days_left - 1) // writing_days_left
+        return {
+            "finish_date": d_str,
+            "days_left": days_left,
+            "writing_days_per_week": writing_days,
+            "writing_days_left": writing_days_left,
+            "words_remaining": words_remaining,
+            "words_per_writing_day": wpwd,
+        }
 
     def get_summary_stats(self, current_rel_path=None, live_chapter_words=None):
         totals = self.data["file_totals"]
@@ -737,6 +776,8 @@ class ProjectTracker:
             "month_words": month_words, "month_secs": month_secs, "month_wph": month_wph,
             "pace_wps": pace_wps, "pace_wph": best_wph, "avg_words_per_day": int(round(avg_words_per_day)),
             "est_active_secs": est_active_secs, "est_date_actual": est_date_actual, "est_date_goal": est_date_goal,
+            "finish_date": self.data.get("finish_date", ""),
+            "finish_date_pace": self.get_finish_date_pace(current_book_total=book_total),
             "goal_hit_secs": t_entry.get("goal_hit_seconds"),
         }
 

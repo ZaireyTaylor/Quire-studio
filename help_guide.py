@@ -62,6 +62,7 @@ Use the **Workspace Tab Bar** (`+` button) to keep more than one project or mode
 - The activity timer pauses itself after 15 seconds with no typing (`[IDLE]`).
 - Autosave runs 3 seconds after you pause typing and once a minute while you write.
 - Saves write to a temp file and swap in place so a crash won't corrupt a file.
+- Each chapter gets one automatic daily snapshot before its first saved change of the day (up to 14 kept; manual snapshots are never deleted). Snapshots of locked files stay encrypted.
 - If a file changes on disk while you have unsaved edits, a bar asks whether to reload or keep your edits. If you leave the chapter without choosing, your edits are saved beside it as "(unsaved edits ...)".
 - Deleted files go to `.trash/` along with their notes. Restore them from **Project > Trash / Restore Deleted...**.
 - **Write > Privacy & File Lock** lets you password-encrypt sensitive files. They stay encrypted on disk while you edit, and so do any new snapshots. Find & Replace across the project skips them.
@@ -136,7 +137,7 @@ Use the compact switcher bar above the page to move between **Read**, **Corkboar
 - Both the main sidebar and **Worldbuilding > Folders** (`.notes/world/`) support nested folders.
 - Type in the sidebar filter box to narrow files, paths, tags, or stages. Press `Enter` to open the first match.
 - Drag files or folders to reorder or move them. Sidecar notes, snapshots, word caps, due dates, synopses, and Timeline links move with them.
-- Right-click a file to rename, move, duplicate, open **Snapshots...**, **Ignore** from word goals, mark a lecture note (University mode), or delete (moves to `.trash/`).
+- Right-click a file to rename, move, duplicate, **Split Chapter at Cursor...**, **Merge with Next Chapter...** (snapshots saved first, locked files stay locked), open **Snapshots...**, **Ignore** from word goals, mark a lecture note (University mode), or delete (moves to `.trash/`).
 - Import `.docx`, `.odt`, `.rtf`, `.html`, `.epub`, `.txt`, `.org`, `.rst`, `.tex`, and `.adoc`, extract text from PDFs, or save a `.zip` backup of the whole project.
 
 ## Story Timeline (`Ctrl + Shift + T`)
@@ -148,9 +149,9 @@ Shown in Novel, Campaign, Screenplay, Short Story, and Narrative modes. Double-c
 - **Ctrl + Shift + A** builds a copy-paste review prompt with optional notes context (or sends it straight to a local tool if you have one installed).
 
 ## Goals, Export & Themes
-- Set daily/weekly targets, writing days per week, and streak minimums in **Ctrl + G**. View your 12-week heatmap across all projects in **Ctrl + H**.
+- Set daily/weekly targets, writing days per week, an optional **Target Finish Date** (shows words needed per writing day), and streak minimums in **Ctrl + G**. View your 12-week heatmap across all projects in **Ctrl + H**.
 - **Goals > Chapter Length Balance...** plots a clickable bar chart of short and long sections.
-- Export (**Ctrl + E**) to `.pdf` (A5 paperback or A4 academic), `.docx`, `.odt`, `.epub` (with optional cover image), or `.md`. Custom reference templates, Print Preview, Print, and **Write > Copy as Clean HTML** are available too.
+- Export (**Ctrl + E**) to `.pdf` (A5 paperback or A4 academic), `.docx` (including a **Standard Manuscript (Word .docx)** preset for agents and editors), `.odt`, `.epub` (with optional cover image), or `.md`. Custom reference templates, Print Preview, Print, and **Write > Copy as Clean HTML** are available too.
 - Switch themes in **Preferences > Appearance** (or from the Command Palette): Catppuccin Mocha, Classic Paper, Warm Sepia, Nordic Slate, or Solarized Light.
 - **Help > What's Changed...** shows release notes offline. Update checks run against GitHub Releases (turn off in Preferences if you prefer).
 """

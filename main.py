@@ -50,7 +50,8 @@ from updater import UpdateCheckWorker, UpdateDialog, WhatsChangedDialog, fetch_l
 from studio_tools import (
     BacklinksTagsDialog, ContinuityLookupDialog, FindReplaceDialog, MarkerNavigatorDialog,
     ProjectSearchDialog, ProseCheckDialog, SnapshotDialog, SourceLibraryDialog, SpellCheckDialog,
-    SubmissionsDialog, SyllableBreakdownDialog, discover_sibling_vault_dirs,
+    SubmissionsDialog, SyllableBreakdownDialog, create_chapter_snapshot,
+    discover_sibling_vault_dirs, maybe_create_daily_auto_snapshot,
     render_character_card_html,
 )
 from timeline_view import TimelineDialog, TimelineWidget, migrate_timeline_chapter_path
@@ -491,6 +492,8 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
         manage_sub.addSeparator()
         self.act_rename_item = manage_sub.addAction("Rename Current Chapter...", self.rename_current_item)
         manage_sub.addAction("Duplicate Current Document", lambda: self.duplicate_item_by_rel(self.current_rel_path) if self.current_rel_path else None)
+        self.act_split_chapter = manage_sub.addAction("Split Chapter at Cursor...", self.split_current_chapter_at_cursor)
+        self.act_merge_chapter = manage_sub.addAction("Merge with Next Chapter...", self.merge_current_chapter_with_next)
         self.act_delete_item = manage_sub.addAction("Delete Current Chapter...", self.delete_current_item)
 
         import_sub = self.file_menu.addMenu("Import && Convert")
@@ -3664,6 +3667,11 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
                 self._keep_conflicting_edits(text)
             else:
                 pw = self._session_passphrases.get(self.current_rel_path)
+                if os.path.isfile(self.current_full_path):
+                    prior_text = self._loaded_text if self._loaded_text is not None else read_text_file(self.current_full_path)
+                    maybe_create_daily_auto_snapshot(
+                        self.tracker.root_folder, self.current_rel_path, prior_text, passphrase=pw,
+                    )
                 atomic_write_text(self.current_full_path, encrypt_text(text, pw) if pw else text)
                 self._stamp_loaded(text)
         self.is_dirty = False
@@ -3905,6 +3913,14 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
             time_lbl + (f"  •  {s['pace_wph']:,} wph" if s["pace_wph"] > 0 else "") + tag,
             saved_line,
         ]
+        fdp = s.get("finish_date_pace")
+        if fdp:
+            if fdp["words_remaining"] == 0:
+                common_details.insert(3, f"Finish goal ({fdp['finish_date']}): Goal reached")
+            elif fdp["writing_days_left"] <= 0:
+                common_details.insert(3, f"Finish goal ({fdp['finish_date']}): {fdp['words_remaining']:,}w left (date passed)")
+            else:
+                common_details.insert(3, f"Finish goal ({fdp['finish_date']}): {fdp['words_per_writing_day']:,}w/writing day ({fdp['writing_days_left']} left)")
         today_short = (
             f"Today: {s['today_words']:,}/{s['daily_goal']:,}w{paused_short} ▾"
             if s["daily_goal"] > 0
@@ -4099,7 +4115,8 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
         dlg = ExportDialog(self, self.tracker.root_folder, arcs, self.current_rel_path, default_scope, default_arc, cfg_loader=load_cfg, cfg_saver=save_cfg)
         if dlg.exec() == QDialog.Accepted:
             meta = {"institution": dlg.m_inst_edit.text().strip(), "name": dlg.m_name_edit.text().strip(), "student_id": dlg.m_id_edit.text().strip(), "paper": dlg.m_paper_edit.text().strip(), "lecturer": dlg.m_lect_edit.text().strip()}
-            save_cfg({"massey_meta": meta})
+            ms_meta = {"author": dlg.ms_author_edit.text().strip(), "contact": dlg.ms_contact_edit.text().strip(), "short_title": dlg.ms_short_title_edit.text().strip()}
+            save_cfg({"massey_meta": meta, "manuscript_meta": ms_meta})
             try:
                 export_custom(
                     self.tracker.root_folder, dlg.path_edit.text().strip(),
@@ -4113,6 +4130,8 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
                     strip_gm=dlg.handout_chk.isChecked(),
                     epub_cover_path=dlg.epub_cover_edit.text().strip() or None,
                     reference_doc_path=dlg.ref_doc_edit.text().strip() or None,
+                    manuscript_style=dlg.manuscript_chk.isChecked(),
+                    manuscript_meta=ms_meta,
                 )
                 QMessageBox.information(self, "Export Complete", f"Exported to:{chr(10)}{dlg.path_edit.text().strip()}")
             except Exception as err:
@@ -4153,6 +4172,8 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
     def edit_goals(self):
         if not self.tracker:
             return
+        ch_w = count_words(self.editor.toPlainText(), exclude_references=(self.app_mode in ("uni", "research")), exclude_cover=(self.app_mode in ("uni", "research"))) if self.current_rel_path else 0
+        s = self.tracker.get_summary_stats(self.current_rel_path, ch_w)
         dlg = GoalsDialog(
             self,
             daily_goal=self.tracker.data.get("daily_goal", 500),
@@ -4161,13 +4182,15 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
             writing_days=self.tracker.data.get("writing_days_per_week", 5),
             streak_min_words=self.streak_min_words,
             grace_days_per_week=self.streak_grace_days,
+            finish_date=self.tracker.data.get("finish_date", ""),
+            current_book_words=s["book_total"],
         )
         if dlg.exec() == QDialog.Accepted:
             d, w, b, wd, smin = dlg.get_values()
             self.streak_min_words = max(1, int(smin))
             self.streak_grace_days = dlg.get_grace_days()
             save_cfg({"streak_min_words": self.streak_min_words, "streak_grace_days": self.streak_grace_days})
-            self.tracker.set_goals(d, w, b, writing_days=wd)
+            self.tracker.set_goals(d, w, b, writing_days=wd, finish_date=dlg.get_finish_date())
             self.refresh_bottom_bar()
 
     def edit_assignment_meta(self):
@@ -4318,6 +4341,18 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
             f"App-Wide Streak: {st['current_streak']}d current  |  {st['longest_streak']}d longest  |  {st['active_days']} active day(s) (≥{st['min_words']:,}w/day across {st.get('project_count', 1)} project(s)){hint_line}\n"
             f"Est. Finish (actual): {s['est_date_actual'] or 'N/A'}  |  Est. Finish (goal): {s['est_date_goal'] or 'N/A'}"
         )
+        fdp = s.get("finish_date_pace")
+        if fdp:
+            if fdp["words_remaining"] == 0:
+                msg += f"\nFinish-Date Goal ({fdp['finish_date']}): Project goal reached"
+            elif fdp["writing_days_left"] <= 0:
+                msg += f"\nFinish-Date Goal ({fdp['finish_date']}): Date passed ({fdp['words_remaining']:,}w remaining)"
+            else:
+                msg += (
+                    f"\nFinish-Date Goal ({fdp['finish_date']}): "
+                    f"{fdp['words_per_writing_day']:,}w/writing day "
+                    f"({fdp['writing_days_left']} writing day(s) left, {fdp['words_remaining']:,}w left)"
+                )
         if self.app_mode in ("uni", "research") and self.current_rel_path:
             p = self.tracker.get_due_pace(self.current_rel_path, ch_w)
             if p:
@@ -4618,6 +4653,217 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
         self.backup_worker.finished_ok.connect(_on_bkp_ok)
         self.backup_worker.failed.connect(_on_bkp_fail)
         self.backup_worker.start()
+
+    def _ordered_project_chapters(self):
+        if not self.tracker:
+            return []
+        root = self.tracker.root_folder
+        items = []
+        for dp, dns, fns in os.walk(root):
+            dns[:] = sorted([d for d in dns if not d.startswith(".")])
+            for fn in sorted(fns):
+                if not fn.lower().endswith(".md") or fn.startswith(".") or fn == "worldbuilding_notes.md":
+                    continue
+                fp = os.path.join(dp, fn)
+                if not os.path.isfile(fp):
+                    continue
+                rel = os.path.relpath(fp, root)
+                if self.tracker.is_lecture_note(rel):
+                    continue
+                items.append(rel)
+        return self.tracker.get_ordered_chapters(items)
+
+    def split_current_chapter_at_cursor(self, new_title=None):
+        """Split the open chapter at the cursor after taking a snapshot. Keeps locked files locked."""
+        if not self.tracker or not self.current_rel_path or not self.current_full_path:
+            QMessageBox.information(self, "Split Chapter", "Open a chapter first.")
+            return None
+        if getattr(self, "_corkboard_mode", False) or getattr(self, "_continuous_mode", False):
+            QMessageBox.information(self, "Split Chapter", "Switch to the single-file editor to split at the cursor.")
+            return None
+        root = self.tracker.root_folder
+        rel_p = self.current_rel_path
+        full_text = self.editor.toPlainText()
+        pos = self.editor.textCursor().position()
+        before_text = full_text[:pos].rstrip()
+        after_text = full_text[pos:].lstrip("\n")
+        if not before_text.strip() or not after_text.strip():
+            QMessageBox.information(self, "Split Chapter", "Place the cursor inside the chapter text to split it.")
+            return None
+        old_stem = os.path.splitext(os.path.basename(rel_p))[0]
+        if new_title is None:
+            raw_name, ok = QInputDialog.getText(
+                self, "Split Chapter", "Name for the new second chapter:", text=f"{old_stem} (Part 2)",
+            )
+            if not ok or not raw_name.strip():
+                return None
+        else:
+            raw_name = str(new_title)
+        clean_name = raw_name.strip().replace("\\", "/").lstrip("/")
+        fn = clean_name if clean_name.lower().endswith(".md") else f"{clean_name}.md"
+        parent_dir = os.path.dirname(rel_p)
+        base_dir = os.path.join(root, parent_dir) if parent_dir else root
+        try:
+            new_full = safe_subpath(root, base_dir, fn)
+        except ValueError as err:
+            QMessageBox.warning(self, "Invalid Name", str(err))
+            return None
+        if os.path.exists(new_full):
+            QMessageBox.warning(self, "Split Chapter", f"'{fn}' already exists in this folder.")
+            return None
+        new_rel = os.path.relpath(new_full, root)
+
+        pw = self._session_passphrases.get(rel_p)
+        create_chapter_snapshot(root, rel_p, full_text, label="before_split", passphrase=pw)
+        os.makedirs(os.path.dirname(new_full), exist_ok=True)
+        atomic_write_text(self.current_full_path, encrypt_text(before_text, pw) if pw else before_text)
+        atomic_write_text(new_full, encrypt_text(after_text, pw) if pw else after_text)
+        if pw:
+            self._session_passphrases[new_rel] = pw
+
+        # Copy chapter note sidecar if present
+        old_note = self._chapter_note_path(rel_p)
+        new_note = self._chapter_note_path(new_rel)
+        if old_note and new_note and os.path.isfile(old_note) and not os.path.exists(new_note):
+            try:
+                atomic_write_text(new_note, read_text_file(old_note))
+            except OSError:
+                pass
+
+        # Preserve order and metadata without inflating today's word count
+        ordered = self._ordered_project_chapters()
+        cur_order = [p for p in self.tracker.data.get("chapter_order", []) if p in ordered or os.path.isfile(os.path.join(root, p))]
+        if rel_p not in cur_order:
+            cur_order = list(ordered)
+        if rel_p in cur_order:
+            idx = cur_order.index(rel_p)
+            if new_rel in cur_order:
+                cur_order.remove(new_rel)
+            cur_order.insert(idx + 1, new_rel)
+        else:
+            cur_order.append(new_rel)
+        self.tracker.data["chapter_order"] = cur_order
+        if rel_p in self.tracker.data.get("file_statuses", {}):
+            self.tracker.data["file_statuses"][new_rel] = self.tracker.data["file_statuses"][rel_p]
+        if self.tracker.is_ignored(rel_p) and new_rel not in self.tracker.data.setdefault("ignored_files", []):
+            self.tracker.data["ignored_files"].append(new_rel)
+        if self.tracker.is_lecture_note(rel_p) and new_rel not in self.tracker.data.setdefault("lecture_notes", []):
+            self.tracker.data["lecture_notes"].append(new_rel)
+        totals = self.tracker.data.setdefault("file_totals", {})
+        totals[rel_p] = self._count_doc_words(before_text)
+        totals[new_rel] = self._count_doc_words(after_text)
+        self.tracker.save()
+
+        self._loading = True
+        self.editor.setPlainText(before_text)
+        self._loading = False
+        self.is_dirty = False
+        self._stamp_loaded(before_text)
+        self._sync_all_block_alignments()
+        self.reload_tree()
+        self.update_banner()
+        self.refresh_bottom_bar()
+        self.show_toast(f"Split into {os.path.basename(new_rel)} (snapshot saved)")
+        return new_rel
+
+    def merge_current_chapter_with_next(self, confirm=True):
+        """Merge the open chapter with the next chapter in order after snapshotting both."""
+        if not self.tracker or not self.current_rel_path or not self.current_full_path:
+            QMessageBox.information(self, "Merge Chapters", "Open a chapter first.")
+            return False
+        if getattr(self, "_corkboard_mode", False) or getattr(self, "_continuous_mode", False):
+            QMessageBox.information(self, "Merge Chapters", "Switch to the single-file editor to merge chapters.")
+            return False
+        if not self.save_current_chapter():
+            return False
+        root = self.tracker.root_folder
+        rel_p = self.current_rel_path
+        ordered = self._ordered_project_chapters()
+        if rel_p not in ordered or ordered.index(rel_p) >= len(ordered) - 1:
+            QMessageBox.information(self, "Merge Chapters", "There is no next chapter to merge with.")
+            return False
+        next_rel = ordered[ordered.index(rel_p) + 1]
+        next_full = os.path.join(root, next_rel)
+        if not os.path.isfile(next_full):
+            return False
+        cur_text = self.editor.toPlainText()
+        next_raw = read_text_file(next_full)
+        pw1 = self._session_passphrases.get(rel_p)
+        if is_encrypted_text(next_raw):
+            next_text = self._unlock_text(next_rel, next_raw)
+            if next_text is None:
+                return False
+            pw2 = self._session_passphrases.get(next_rel)
+        else:
+            next_text = next_raw
+            pw2 = None
+        if confirm:
+            ans = QMessageBox.question(
+                self,
+                "Merge Chapters",
+                f"Merge '{rel_p}' with '{next_rel}'?\n\n"
+                "Snapshots of both chapters will be saved first, and the second chapter will move to Trash.",
+                QMessageBox.Yes | QMessageBox.No,
+            )
+            if ans != QMessageBox.Yes:
+                return False
+
+        create_chapter_snapshot(root, rel_p, cur_text, label="before_merge", passphrase=pw1)
+        create_chapter_snapshot(root, next_rel, next_text, label="before_merge", passphrase=pw2)
+        merged_pw = pw1 or pw2
+        if cur_text.strip() and next_text.strip():
+            merged_text = cur_text.rstrip() + "\n\n" + next_text.lstrip("\n")
+        else:
+            merged_text = cur_text if cur_text.strip() else next_text
+        atomic_write_text(self.current_full_path, encrypt_text(merged_text, merged_pw) if merged_pw else merged_text)
+        if merged_pw:
+            self._session_passphrases[rel_p] = merged_pw
+
+        # Carry over chapter notes and synopsis
+        self.save_chapter_note()
+        cur_note_p = self._chapter_note_path(rel_p)
+        nxt_note_p = self._chapter_note_path(next_rel)
+        if cur_note_p and nxt_note_p and os.path.isfile(nxt_note_p):
+            nxt_note = read_text_file(nxt_note_p).strip()
+            if nxt_note:
+                cur_note = read_text_file(cur_note_p).strip() if os.path.isfile(cur_note_p) else ""
+                combined_note = (
+                    f"{cur_note}\n\n--- Notes from {os.path.basename(next_rel)} ---\n\n{nxt_note}"
+                    if cur_note else nxt_note
+                )
+                atomic_write_text(cur_note_p, combined_note)
+        syn_map = self.tracker.data.get("synopses", {})
+        if isinstance(syn_map, dict) and next_rel in syn_map:
+            ns = str(syn_map.get(next_rel, "") or "").strip()
+            cs = str(syn_map.get(rel_p, "") or "").strip()
+            if ns and ns != cs:
+                syn_map[rel_p] = f"{cs}\n{ns}" if cs else ns
+
+        self.tracker.data.setdefault("file_totals", {})[rel_p] = self._count_doc_words(merged_text)
+        for key in ("file_totals", "file_statuses", "synopses", "word_caps", "due_dates"):
+            d = self.tracker.data.get(key)
+            if isinstance(d, dict):
+                d.pop(next_rel, None)
+        for key in ("chapter_order", "ignored_files", "lecture_notes"):
+            lst = self.tracker.data.get(key)
+            if isinstance(lst, list) and next_rel in lst:
+                lst.remove(next_rel)
+        self.tracker.save()
+        move_to_project_trash(root, next_rel)
+        self._session_passphrases.pop(next_rel, None)
+
+        self._loading = True
+        self.editor.setPlainText(merged_text)
+        self._loading = False
+        self.is_dirty = False
+        self._stamp_loaded(merged_text)
+        self._sync_all_block_alignments()
+        self._load_chapter_note()
+        self.reload_tree()
+        self.update_banner()
+        self.refresh_bottom_bar()
+        self.show_toast(f"Merged with {os.path.basename(next_rel)} (snapshots saved, second moved to Trash)")
+        return True
 
     def open_find_replace(self):
         if self.tracker:
@@ -5298,6 +5544,8 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
             ("Find & Replace Across Book...", "Command", self.open_find_replace),
             ("Rename Current Document...", "Command", self.rename_current_item),
             ("Duplicate Current Document", "Command", lambda: self.duplicate_item_by_rel(self.current_rel_path) if self.current_rel_path else None),
+            ("Split Chapter at Cursor...", "Command", self.split_current_chapter_at_cursor),
+            ("Merge with Next Chapter...", "Command", self.merge_current_chapter_with_next),
             ("Toggle Typewriter Scrolling", "Command", lambda: self.toggle_typewriter_mode(not self.typewriter_mode)),
             ("Toggle Dim Inactive Paragraphs", "Command", lambda: self.toggle_dim_paragraphs(not self.dim_paragraphs)),
             ("Toggle Calm Focus Bar", "Command", lambda: self.toggle_calm_focus_bar(not self.calm_focus_bar)),

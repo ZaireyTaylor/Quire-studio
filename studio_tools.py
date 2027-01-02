@@ -16,17 +16,67 @@ from feature_pack import decrypt_text, encrypt_text, is_encrypted_text
 from formatting import extract_inline_markers, format_apa7_intext, format_apa7_reference, parse_block
 from modes import estimate_syllables
 
-def create_chapter_snapshot(root_folder, chapter_rel, text, label="", passphrase=None):
+AUTO_SNAPSHOT_LABEL = "auto"
+DEFAULT_MAX_AUTO_SNAPSHOTS = 14
+_AUTO_SNAP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}_auto(?:_\d+)?\.md$")
+
+
+def is_auto_snapshot_name(filename):
+    return bool(_AUTO_SNAP_RE.match(os.path.basename(filename or "")))
+
+
+def _snapshot_dir(root_folder, chapter_rel):
+    safe_name = chapter_rel.replace("/", "__").replace(chr(92), "__")
+    return os.path.join(root_folder, ".snapshots", safe_name)
+
+
+def has_auto_snapshot_for_day(root_folder, chapter_rel, day=None):
+    snap_dir = _snapshot_dir(root_folder, chapter_rel)
+    if not os.path.isdir(snap_dir):
+        return False
+    prefix = (day or datetime.date.today()).isoformat() + "_"
+    try:
+        for fn in os.listdir(snap_dir):
+            if fn.startswith(prefix) and is_auto_snapshot_name(fn):
+                return True
+    except OSError:
+        return False
+    return False
+
+
+def prune_auto_snapshots(root_folder, chapter_rel, max_auto=DEFAULT_MAX_AUTO_SNAPSHOTS):
+    """Delete oldest automatic daily snapshots beyond `max_auto`. Never deletes manual snapshots."""
+    snap_dir = _snapshot_dir(root_folder, chapter_rel)
+    if not os.path.isdir(snap_dir):
+        return []
+    keep = max(1, int(max_auto))
+    try:
+        autos = sorted(fn for fn in os.listdir(snap_dir) if is_auto_snapshot_name(fn))
+    except OSError:
+        return []
+    removed = []
+    while len(autos) > keep:
+        oldest = autos.pop(0)
+        fp = os.path.join(snap_dir, oldest)
+        try:
+            os.remove(fp)
+            removed.append(fp)
+        except OSError:
+            pass
+    return removed
+
+
+def create_chapter_snapshot(root_folder, chapter_rel, text, label="", passphrase=None, timestamp=None):
     """Save a timestamped backup snapshot of a chapter under .snapshots/.
 
     Pass the file's passphrase for a locked chapter so the snapshot is encrypted too.
     """
     if passphrase and not is_encrypted_text(text):
         text = encrypt_text(text, passphrase)
-    safe_name = chapter_rel.replace("/", "__").replace(chr(92), "__")
-    snap_dir = os.path.join(root_folder, ".snapshots", safe_name)
+    snap_dir = _snapshot_dir(root_folder, chapter_rel)
     os.makedirs(snap_dir, exist_ok=True)
-    ts = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    dt = timestamp if isinstance(timestamp, datetime.datetime) else datetime.datetime.now()
+    ts = dt.strftime("%Y-%m-%d_%H-%M-%S")
     safe_label = re.sub(r"[^\w.\-]+", "_", label).strip("_") if label else ""
     suffix = ("_" + safe_label) if safe_label else ""
     snap_path = os.path.join(snap_dir, f"{ts}{suffix}.md")
@@ -36,6 +86,25 @@ def create_chapter_snapshot(root_folder, chapter_rel, text, label="", passphrase
             idx += 1
         snap_path = os.path.join(snap_dir, f"{ts}{suffix}_{idx}.md")
     atomic_write_text(snap_path, text)
+    return snap_path
+
+
+def maybe_create_daily_auto_snapshot(
+    root_folder, chapter_rel, original_text, passphrase=None,
+    max_auto=DEFAULT_MAX_AUTO_SNAPSHOTS, day=None,
+):
+    """Create one automatic snapshot per chapter per day before its first saved edit."""
+    if original_text is None:
+        return None
+    target_day = day or datetime.date.today()
+    if has_auto_snapshot_for_day(root_folder, chapter_rel, day=target_day):
+        return None
+    ts = datetime.datetime.combine(target_day, datetime.time(0, 0, 0)) if day is not None else None
+    snap_path = create_chapter_snapshot(
+        root_folder, chapter_rel, original_text,
+        label=AUTO_SNAPSHOT_LABEL, passphrase=passphrase, timestamp=ts,
+    )
+    prune_auto_snapshots(root_folder, chapter_rel, max_auto=max_auto)
     return snap_path
 
 class FindReplaceDialog(QDialog):

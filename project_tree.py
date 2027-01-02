@@ -419,6 +419,9 @@ class ProjectTreeMixin:
         ren_act.triggered.connect(lambda checked=False, r=rel_p: self.rename_item_by_rel(r))
         dup_act = menu.addAction("Duplicate")
         dup_act.triggered.connect(lambda checked=False, r=rel_p: self.duplicate_item_by_rel(r))
+        if rel_p == self.current_rel_path:
+            menu.addAction("Split Chapter at Cursor...", self.split_current_chapter_at_cursor)
+            menu.addAction("Merge with Next Chapter...", self.merge_current_chapter_with_next)
         del_act = menu.addAction("Delete...")
         del_act.triggered.connect(lambda checked=False, r=rel_p: self.delete_item_by_rel(r))
         menu.exec(self.tree.viewport().mapToGlobal(pos))

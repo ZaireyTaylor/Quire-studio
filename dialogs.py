@@ -2,10 +2,10 @@ import json
 import os
 import sys
 
-from PySide6.QtCore import QEvent, QSize, Qt
+from PySide6.QtCore import QDate, QEvent, QSize, Qt
 from PySide6.QtGui import QColor, QFont, QIcon, QKeySequence, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDialog, QFileDialog, QFontComboBox, QFormLayout,
+    QCheckBox, QComboBox, QDateEdit, QDialog, QFileDialog, QFontComboBox, QFormLayout,
     QFrame, QGridLayout, QGroupBox, QHBoxLayout, QInputDialog, QKeySequenceEdit,
     QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMessageBox,
     QPushButton, QScrollArea, QSpinBox, QSplitter, QTabWidget, QVBoxLayout,
@@ -1144,6 +1144,27 @@ class ExportDialog(QDialog):
         self.academic_chk.setChecked(self.is_uni)
         form.addRow("", self.academic_chk)
 
+        self.manuscript_chk = QCheckBox("Standard Manuscript Format (Word .docx — 12pt Times New Roman, double-spaced)")
+        self.manuscript_chk.setChecked(False)
+        form.addRow("", self.manuscript_chk)
+
+        self.academic_chk.toggled.connect(lambda c: self.manuscript_chk.setChecked(False) if c else None)
+        self.manuscript_chk.toggled.connect(lambda c: self.academic_chk.setChecked(False) if c else None)
+
+        saved_ms = self._load_cfg().get("manuscript_meta", {}) if isinstance(self._load_cfg().get("manuscript_meta"), dict) else {}
+        self.ms_author_lbl = QLabel("Author Name:")
+        self.ms_author_edit = QLineEdit(saved_ms.get("author", ""))
+        self.ms_author_edit.setPlaceholderText("Full name for title page and header")
+        self.ms_contact_lbl = QLabel("Contact / Email:")
+        self.ms_contact_edit = QLineEdit(saved_ms.get("contact", ""))
+        self.ms_contact_edit.setPlaceholderText("Email or address for title page (optional)")
+        self.ms_short_title_lbl = QLabel("Header Short Title:")
+        self.ms_short_title_edit = QLineEdit(saved_ms.get("short_title", ""))
+        self.ms_short_title_edit.setPlaceholderText("Short title shown in running header")
+        form.addRow(self.ms_author_lbl, self.ms_author_edit)
+        form.addRow(self.ms_contact_lbl, self.ms_contact_edit)
+        form.addRow(self.ms_short_title_lbl, self.ms_short_title_edit)
+
         self.handout_chk = QCheckBox("Player Handout (Strip [[GM: ...]] && [[SECRET: ...]] blocks)")
         self.handout_chk.setChecked(False)
         self.handout_chk.setVisible(bool(parent and getattr(parent, "app_mode", "") == "campaign"))
@@ -1221,6 +1242,7 @@ class ExportDialog(QDialog):
         self.scope_combo.currentIndexChanged.connect(self._sync_ui)
         self.arc_combo.currentIndexChanged.connect(self._sync_ui)
         self.fmt_combo.currentIndexChanged.connect(self._sync_ui)
+        self.manuscript_chk.toggled.connect(self._sync_ui)
         self._sync_ui()
 
     def _apply_preset(self):
@@ -1237,6 +1259,7 @@ class ExportDialog(QDialog):
         if p.get("page_size") in PAGE_SIZES:
             self.page_combo.setCurrentText(p["page_size"])
         self.academic_chk.setChecked(bool(p.get("academic", False)))
+        self.manuscript_chk.setChecked(bool(p.get("manuscript", False)))
         self.headings_chk.setChecked(bool(p.get("headings", True)))
         self.breaks_chk.setChecked(bool(p.get("breaks", True)))
 
@@ -1250,6 +1273,7 @@ class ExportDialog(QDialog):
             "fmt": self.fmt_combo.currentData(),
             "page_size": self.page_combo.currentText(),
             "academic": self.academic_chk.isChecked(),
+            "manuscript": self.manuscript_chk.isChecked(),
             "headings": self.headings_chk.isChecked(),
             "breaks": self.breaks_chk.isChecked(),
         }
@@ -1273,6 +1297,11 @@ class ExportDialog(QDialog):
         }
         parent = self.parent()
         refs = parent.note_editors["general"].toPlainText() if (parent and getattr(parent, "app_mode", "") in ("uni", "research")) else ""
+        ms_meta = {
+            "author": self.ms_author_edit.text().strip(),
+            "contact": self.ms_contact_edit.text().strip(),
+            "short_title": self.ms_short_title_edit.text().strip(),
+        }
         return compile_export_markdown(
             self.root_folder,
             scope=self.scope_combo.currentData(),
@@ -1284,6 +1313,8 @@ class ExportDialog(QDialog):
             references_text=refs,
             massey_meta=meta,
             strip_gm=self.handout_chk.isChecked(),
+            manuscript_style=self.manuscript_chk.isChecked(),
+            manuscript_meta=ms_meta,
         )
 
     def _on_preview(self):
@@ -1317,10 +1348,18 @@ class ExportDialog(QDialog):
         self.breaks_chk.setEnabled(sc != "chapter")
         is_epub = (ext == ".epub")
         is_office = ext in (".docx", ".odt")
+        is_ms = self.manuscript_chk.isChecked() and ext == ".docx"
         self.epub_cover_row_lbl.setVisible(is_epub)
         self.epub_cover_wrap.setVisible(is_epub)
         self.ref_doc_row_lbl.setVisible(is_office)
         self.ref_doc_wrap.setVisible(is_office)
+        self.manuscript_chk.setEnabled(ext == ".docx")
+        for w in (
+            self.ms_author_lbl, self.ms_author_edit,
+            self.ms_contact_lbl, self.ms_contact_edit,
+            self.ms_short_title_lbl, self.ms_short_title_edit,
+        ):
+            w.setVisible(is_ms)
         self.path_edit.setText(self._default_filename())
 
     def _browse_epub_cover(self):
@@ -1466,11 +1505,12 @@ class CompanionPanelsWindow(QMainWindow):
 class GoalsDialog(QDialog):
     """Dialog for daily/weekly/project word goals and writing days per week."""
 
-    def __init__(self, parent, daily_goal=500, weekly_goal=2500, book_goal=100000, writing_days=5, streak_min_words=50, grace_days_per_week=0):
+    def __init__(self, parent, daily_goal=500, weekly_goal=2500, book_goal=100000, writing_days=5, streak_min_words=50, grace_days_per_week=0, finish_date="", current_book_words=0):
         super().__init__(parent)
         self.setWindowTitle("Word Goals & Schedule")
-        self.resize(440, 310)
+        self.resize(460, 380)
         self._syncing = False
+        self._current_book_words = max(0, int(current_book_words or 0))
 
         lay = QVBoxLayout(self)
         form = QFormLayout()
@@ -1525,6 +1565,27 @@ class GoalsDialog(QDialog):
         self.grace_days_spin.setValue(max(0, min(2, int(grace_days_per_week or 0))))
         form.addRow("Streak Grace Days:", self.grace_days_spin)
 
+        fd_row = QHBoxLayout()
+        fd_row.setContentsMargins(0, 0, 0, 0)
+        self.finish_date_chk = QCheckBox("Finish by")
+        self.finish_date_edit = QDateEdit()
+        self.finish_date_edit.setCalendarPopup(True)
+        self.finish_date_edit.setDisplayFormat("yyyy-MM-dd")
+        parsed_fd = QDate.fromString((finish_date or "").strip(), "yyyy-MM-dd")
+        if parsed_fd.isValid():
+            self.finish_date_chk.setChecked(True)
+            self.finish_date_edit.setDate(parsed_fd)
+        else:
+            self.finish_date_chk.setChecked(False)
+            self.finish_date_edit.setDate(QDate.currentDate().addDays(60))
+        self.finish_date_edit.setEnabled(self.finish_date_chk.isChecked())
+        self.finish_date_chk.toggled.connect(self.finish_date_edit.setEnabled)
+        self.finish_date_chk.toggled.connect(self._update_summary)
+        self.finish_date_edit.dateChanged.connect(self._update_summary)
+        fd_row.addWidget(self.finish_date_chk)
+        fd_row.addWidget(self.finish_date_edit, 1)
+        form.addRow("Target Finish Date:", fd_row)
+
         lay.addLayout(form)
 
         self.summary_lbl = QLabel("")
@@ -1566,6 +1627,11 @@ class GoalsDialog(QDialog):
         if checked:
             self._on_rate_changed()
 
+    def get_finish_date(self):
+        if self.finish_date_chk.isChecked():
+            return self.finish_date_edit.date().toString("yyyy-MM-dd")
+        return ""
+
     def _update_summary(self):
         days = self.days_spin.value()
         weekly = self.weekly_spin.value()
@@ -1573,7 +1639,22 @@ class GoalsDialog(QDialog):
         book = self.book_spin.value()
         per_day = int(round(weekly / days)) if weekly > 0 else daily
         txt = f"Plan: {days} day(s)/week at ~{per_day:,} words/writing day ({weekly:,} words/week)."
-        if weekly > 0 and book > 0:
+        if self.finish_date_chk.isChecked() and book > 0:
+            qtarget = self.finish_date_edit.date()
+            days_left = QDate.currentDate().daysTo(qtarget)
+            remaining = max(0, book - self._current_book_words)
+            if remaining == 0:
+                txt += f" Target finish date ({qtarget.toString('yyyy-MM-dd')}): project goal reached."
+            elif days_left <= 0:
+                txt += f" Target date ({qtarget.toString('yyyy-MM-dd')}) has passed ({remaining:,} words left)."
+            else:
+                wd_left = max(1, int(round(days_left * days / 7.0)))
+                wpwd = (remaining + wd_left - 1) // wd_left
+                txt += (
+                    f" To finish by {qtarget.toString('yyyy-MM-dd')}: "
+                    f"{wpwd:,} words/writing day ({wd_left} writing day(s) left, {remaining:,} words left)."
+                )
+        elif weekly > 0 and book > 0:
             weeks = (book + weekly - 1) // weekly
             txt += f" Full goal takes ~{weeks:,} week(s) from zero."
         self.summary_lbl.setText(txt)

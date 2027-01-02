@@ -13,7 +13,7 @@ from checker import SpellHighlighter
 from edition import atomic_write_text, read_text_file
 from feature_pack import decrypt_text, encrypt_text, is_encrypted_text
 from inline_images import MarkdownImageTextEdit, save_qimage_to_project
-from studio_tools import create_chapter_snapshot
+from studio_tools import create_chapter_snapshot, has_auto_snapshot_for_day, maybe_create_daily_auto_snapshot
 from tracker import count_words
 
 
@@ -437,6 +437,9 @@ class _SectionBlock(QFrame):
             create_chapter_snapshot(
                 self.root_folder, self.rel_p, read_text_file(self.full_path), label="changed_outside_quire",
             )
+        elif os.path.isfile(self.full_path) and not has_auto_snapshot_for_day(self.root_folder, self.rel_p):
+            prior_raw = read_text_file(self.full_path)
+            maybe_create_daily_auto_snapshot(self.root_folder, self.rel_p, prior_raw, passphrase=pw)
         atomic_write_text(self.full_path, out_text)
         try:
             self._disk_mtime = os.stat(self.full_path).st_mtime_ns
