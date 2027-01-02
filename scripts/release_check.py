@@ -185,6 +185,8 @@ def check_unit_tests():
     )
     tail = [ln.strip() for ln in (res.stderr + "\n" + res.stdout).splitlines() if ln.strip()][-3:]
     summary = " | ".join(tail)
+    if res.returncode != 0:
+        sys.stderr.write((res.stderr or res.stdout)[-4000:] + "\n")
     return res.returncode == 0, summary
 
 

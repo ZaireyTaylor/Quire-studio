@@ -844,8 +844,8 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
         self.view_bar.setObjectName("ViewSwitcherBar")
         self.view_bar.setFixedHeight(30)
         vb_lay = QHBoxLayout(self.view_bar)
-        vb_lay.setContentsMargins(6, 2, 6, 2)
-        vb_lay.setSpacing(4)
+        vb_lay.setContentsMargins(4, 2, 4, 2)
+        vb_lay.setSpacing(3)
         self.read_mode_btn = QPushButton("Read")
         self.read_mode_btn.setCheckable(True)
         self.read_mode_btn.setToolTip("Toggle Reading / Preview Mode (Ctrl+Shift+V)")
@@ -899,8 +899,8 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
         fmt_inner = QWidget()
         fmt_inner.setObjectName("FormatBarInner")
         fmt_lay = QHBoxLayout(fmt_inner)
-        fmt_lay.setContentsMargins(6, 3, 6, 3)
-        fmt_lay.setSpacing(4)
+        fmt_lay.setContentsMargins(4, 3, 4, 3)
+        fmt_lay.setSpacing(2)
         self.undo_btn = QPushButton("↶")
         self.undo_btn.setFixedSize(26, 24)
         self.undo_btn.setFocusPolicy(Qt.NoFocus)
@@ -966,7 +966,7 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
         ]:
             ib = QPushButton(label)
             ib.setToolTip(tip)
-            ib.setFixedSize(28, 26)
+            ib.setFixedSize(26, 26)
             ib.setFocusPolicy(Qt.NoFocus)
             f = QFont("Sans", 10)
             f.setBold(bold_f)
@@ -1705,6 +1705,7 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
             f"QScrollArea#FormatBarScroll {{ background-color: {t['bg_panel']}; border: 1px solid {t['border']}; border-radius: 4px; }} "
             f"QScrollArea#FormatBarScroll > QWidget > QWidget {{ background: transparent; border: none; }} "
             f"QWidget#FormatBarInner {{ background: transparent; border: none; }} "
+            f"QWidget#FormatBarInner QPushButton {{ padding: 2px 6px; }} "
             f"QScrollArea#FormatBarScroll QScrollBar:horizontal {{ background: transparent; height: 5px; margin: 0px 4px 1px 4px; border: none; }} "
             f"QScrollArea#FormatBarScroll QScrollBar::handle:horizontal {{ background: {t['border']}; min-width: 28px; border-radius: 2px; }} "
             f"QScrollArea#FormatBarScroll QScrollBar::handle:horizontal:hover {{ background: {t['accent']}; }} "
