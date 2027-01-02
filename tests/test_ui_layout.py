@@ -582,3 +582,80 @@ class TestUILayout(QuireWindowTestCase):
         for name, act in win._theme_actions.items():
             self.assertEqual(act.isChecked(), name == target_theme)
         win.close()
+
+    def test_phase1_shortcuts_notes_tabs_and_theme_controls(self):
+        import re
+        from PySide6.QtGui import QKeySequence, QShortcut
+        from PySide6.QtWidgets import QTabBar
+        import dialogs
+        import themes
+
+        # 1. No default shortcut clashes across DEFAULT_SHORTCUTS, menu actions, or QShortcuts
+        with tempfile.TemporaryDirectory() as td:
+            with open(os.path.join(td, "ch1.md"), "w", encoding="utf-8") as f:
+                f.write("# Chapter 1\nSample text.\n")
+            win = quire_main.QuireWindow(td)
+            try:
+                self.assertEqual(win.act_insert_lookup.shortcut().toString(QKeySequence.PortableText), "Ctrl+Shift+L")
+                self.assertEqual(win.act_lookup.shortcut().toString(QKeySequence.PortableText), "Ctrl+Shift+K")
+
+                seen = {}
+
+                def _check_menu(menu, prefix=""):
+                    for act in menu.actions():
+                        if act.menu() is not None:
+                            _check_menu(act.menu(), prefix + act.text() + " > ")
+                            continue
+                        sc = act.shortcut().toString(QKeySequence.PortableText)
+                        if sc:
+                            label = prefix + act.text()
+                            self.assertNotIn(sc, seen, f"Shortcut clash {sc}: {seen.get(sc)} vs {label}")
+                            seen[sc] = label
+
+                _check_menu(win.menuBar())
+                for sc_obj in win.findChildren(QShortcut):
+                    sc = sc_obj.key().toString(QKeySequence.PortableText)
+                    if sc:
+                        self.assertNotIn(sc, seen, f"QShortcut clash {sc}: {seen.get(sc)} vs QShortcut")
+                        seen[sc] = f"QShortcut({sc})"
+
+                # 2. Notes tabs show close button only on active tab and remain readable at 1366x768
+                win.resize(1366, 768)
+                win.show()
+                _APP.processEvents()
+                bar = win.notes_tabs.tabBar()
+                self.assertEqual(bar.count(), 3)
+                bar._sync_close_buttons()
+                _APP.processEvents()
+                cur_idx = bar.currentIndex()
+                for i in range(bar.count()):
+                    btn = bar.tabButton(i, QTabBar.RightSide) or bar.tabButton(i, QTabBar.LeftSide)
+                    if btn is not None:
+                        if i == cur_idx:
+                            self.assertTrue(btn.isVisible())
+                        else:
+                            self.assertFalse(btn.isVisible())
+                            self.assertEqual(btn.width(), 0)
+                    self.assertGreaterEqual(bar.tabRect(i).width(), 52, f"Notes tab {i} too narrow: {bar.tabRect(i).width()}")
+            finally:
+                win.close()
+
+        # Saved custom shortcuts are respected on startup
+        quire_main.save_cfg({"shortcuts": {"lookup": "Ctrl+Alt+L", "insert_lookup": "Ctrl+Alt+I"}})
+        win_custom = quire_main.QuireWindow()
+        try:
+            self.assertEqual(win_custom.act_lookup.shortcut().toString(QKeySequence.PortableText), "Ctrl+Alt+L")
+            self.assertEqual(win_custom.act_insert_lookup.shortcut().toString(QKeySequence.PortableText), "Ctrl+Alt+I")
+        finally:
+            win_custom.close()
+
+        # 3. Every theme generates existing SVG icons for checked checkboxes and combobox arrows
+        url_re = re.compile(r'url\("([^"]+)"\)')
+        for t_name, t_vals in themes.THEMES.items():
+            qss = themes.build_stylesheet(t_vals)
+            self.assertIn("QCheckBox::indicator:checked", qss, t_name)
+            self.assertIn("QComboBox::down-arrow", qss, t_name)
+            urls = url_re.findall(qss)
+            self.assertGreaterEqual(len(urls), 2, f"Expected check and arrow URLs in {t_name}")
+            for u in urls:
+                self.assertTrue(os.path.isfile(u), f"Missing theme icon SVG {u} for {t_name}")

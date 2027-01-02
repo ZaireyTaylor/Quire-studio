@@ -112,9 +112,41 @@ class _ExpandingActiveTabBar(QTabBar):
         self._in_size_hint = False
         self.currentChanged.connect(self._on_active_tab_changed)
 
+    def _sync_close_buttons(self):
+        cur_idx = self.currentIndex()
+        for i in range(self.count()):
+            is_active = (i == cur_idx)
+            for side in (QTabBar.RightSide, QTabBar.LeftSide):
+                btn = self.tabButton(i, side)
+                if btn is not None:
+                    btn.setVisible(is_active)
+                    if is_active:
+                        btn.setMinimumSize(14, 14)
+                        btn.setMaximumSize(18, 18)
+                    else:
+                        btn.setFixedSize(0, 0)
+
     def _on_active_tab_changed(self, _idx):
+        self._sync_close_buttons()
         self.updateGeometry()
         self.update()
+
+    def tabInserted(self, index):
+        super().tabInserted(index)
+        self._sync_close_buttons()
+        QTimer.singleShot(0, self._sync_close_buttons)
+
+    def tabRemoved(self, index):
+        super().tabRemoved(index)
+        self._sync_close_buttons()
+
+    def tabLayoutChange(self):
+        super().tabLayoutChange()
+        self._sync_close_buttons()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._sync_close_buttons()
 
     def tabSizeHint(self, index):
         sz = super().tabSizeHint(index)
@@ -123,7 +155,7 @@ class _ExpandingActiveTabBar(QTabBar):
         cnt = self.count()
         bar_w = self.width()
         cur_idx = self.currentIndex()
-        if cnt <= 1 or bar_w <= 0 or cur_idx < 0 or index == cur_idx:
+        if cnt <= 1 or bar_w <= 0 or cur_idx < 0:
             return sz
         self._in_size_hint = True
         try:
@@ -132,8 +164,12 @@ class _ExpandingActiveTabBar(QTabBar):
             self._in_size_hint = False
         if sum(nat_widths) <= bar_w:
             return sz
-        cur_w = nat_widths[cur_idx]
-        avail = max(42, (bar_w - cur_w - 8) // max(1, cnt - 1))
+        min_inactive = 56
+        max_active = max(84, bar_w - min_inactive * (cnt - 1) - 6)
+        cur_w = min(nat_widths[cur_idx], max_active)
+        if index == cur_idx:
+            return QSize(cur_w, sz.height())
+        avail = max(52, (bar_w - cur_w - 6) // max(1, cnt - 1))
         return QSize(min(sz.width(), avail), sz.height())
 
 
@@ -490,7 +526,7 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
         self.act_project_search = find_sub.addAction("Search Across Project (Snippets)...", self.open_project_search, QKeySequence("Ctrl+Shift+H"))
         insert_sub = write_menu.addMenu("Insert")
         self.act_insert_wikilink = insert_sub.addAction("[[Wiki-Link]]...", self.open_wiki_link_inserter, QKeySequence("Ctrl+K"))
-        self.act_insert_lookup = insert_sub.addAction("[[LOOKUP: ...]] Marker", self.insert_lookup_marker, QKeySequence("Ctrl+Shift+L"))
+        self.act_insert_lookup = insert_sub.addAction("[[LOOKUP: ...]] Marker", self.insert_lookup_marker, QKeySequence(sc["insert_lookup"]))
         self.act_insert_table = insert_sub.addAction("Markdown Table...", self.open_table_builder)
         self.act_insert_image = insert_sub.addAction("Image File...", self.insert_local_image)
         self.act_insert_footnote = insert_sub.addAction("Footnote ([^1])", self.insert_footnote)
@@ -712,6 +748,7 @@ class QuireWindow(QMainWindow, ProjectTreeMixin, EditorActionsMixin, WorkspaceTa
             "find_in_doc": self.act_find_doc,
             "find_replace": self.act_find,
             "lookup": self.act_lookup,
+            "insert_lookup": self.act_insert_lookup,
             "story_timeline": self.act_timeline,
             "markers": self.act_markers,
             "source_library": self.act_sources,

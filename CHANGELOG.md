@@ -11,6 +11,9 @@
 - **Images and page breaks in exports (`exporter.py`):** Word, ODT and EPUB exports now include your images, and page breaks are real page breaks instead of horizontal lines. This also fixes the cover page and References page in academic exports.
 
 ### Minor Changes
+- **Fixed `Ctrl+Shift+L` shortcut clash (`dialogs.py`, `main.py`, `help_guide.py`):** `Ctrl+Shift+L` now inserts a `[[LOOKUP: ...]]` marker and **Continuity & Research Lookup** moved to `Ctrl+Shift+K`. Saved custom shortcuts are kept, and both can be changed in Preferences > Shortcuts.
+- **Readable Notes tabs (`main.py`):** The close button now appears only on the active tab, and inactive tabs keep enough width to show their names at 1366px.
+- **Clearer Preferences controls (`themes.py`):** Added crisp checkmark ticks to ticked boxes and downward arrows to dropdown menus across every theme.
 - **Damaged settings and word logs are kept (`edition.py`, `tracker.py`, `main.py`, `studio_tools.py`, `timeline_view.py`, `ttrpg_tools.py`, `checker.py`, `widget.py`):** An unreadable settings file, word log, timeline, campaign file or dictionary is copied to a `.corrupt-` file before Quire starts a new one.
 - **Older text files keep their accents (`edition.py`, `main.py`, `exporter.py`):** Opening a file that isn't UTF-8 no longer replaces accented letters, and viewing a chapter no longer rewrites it.
 - **Linked and missing files (`edition.py`, `project_tree.py`):** Saving a symlinked chapter updates the original file and keeps its permissions, and one broken link no longer stops a project from opening.

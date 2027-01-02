@@ -32,7 +32,8 @@ Open or create a project folder, pick a mode from the top tab bar (or **Project 
 - **Ctrl + Shift + F**: Find & Replace across the whole project (makes a snapshot first)
 - **Ctrl + Shift + H**: Search across project with line snippets
 - **Ctrl + Shift + M**: Draft markers & comments (`[[TODO: ...]]`, `[[CHECK: ...]]`)
-- **Ctrl + Shift + L**: Continuity & research lookup
+- **Ctrl + Shift + K**: Continuity and research lookup
+- **Ctrl + Shift + L**: Insert a `[[LOOKUP: ...]]` marker
 - **Ctrl + Shift + T**: Story Timeline (Novel, Campaign, Screenplay, Short Story, Narrative)
 - **Ctrl + Shift + V**: Reading / Preview Mode (**Browse Wiki** in Wiki mode, Play Mode in Campaign mode)
 - **Alt + Left / Alt + Right**: Back / Forward in Browse Wiki & Campaign Reading Mode (mouse buttons work too)
@@ -92,7 +93,7 @@ In Comic / Game Narrative mode, `[[CHOICE: Option text]]` highlights teal and ge
 Write `[[Character Name]]`, `[[Tavern]]`, or `[[Chapter Title]]` to link to another file. Typing `[[` pops up autocomplete. Use **Ctrl + Click** in Edit Mode to open the target in **Split View (`Ctrl + \\\\`)**, or just click it in Browse Wiki or Campaign Reading Mode.
 
 ## Tags & Backlinks
-Add `#tags` anywhere in drafts or notes (like `#subplot-a` or `#revise`). Check **Write > Backlinks & #Tags...** to see what links back to the current file and browse tags across the project. **Ctrl + Shift + L** searches names, dates, tags, and phrases across drafts and notes.
+Add `#tags` anywhere in drafts or notes (like `#subplot-a` or `#revise`). Check **Write > Backlinks & #Tags...** to see what links back to the current file and browse tags across the project. **Ctrl + Shift + K** searches names, dates, tags, and phrases across drafts and notes. **Ctrl + Shift + L** inserts a `[[LOOKUP: ...]]` marker to check later.
 
 ## Blockquotes, Callouts & Flowcharts
 - Lines starting with `> ` render as a blockquote or read-aloud box.

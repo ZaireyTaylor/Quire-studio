@@ -1,3 +1,6 @@
+import os
+import tempfile
+
 from edition import IS_PUBLIC, load_personal_overlay
 
 THEMES = {
@@ -250,7 +253,47 @@ if not IS_PUBLIC:
             if isinstance(_tk, str) and isinstance(_tv, dict):
                 THEMES[_tk] = _tv
 
+def _hex_luminance(hex_color):
+    h = (hex_color or "").lstrip("#")
+    if len(h) != 6:
+        return 128.0
+    try:
+        r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+    except ValueError:
+        return 128.0
+    return 0.299 * r + 0.587 * g + 0.114 * b
+
+
+def _theme_icon_path(kind, color_hex):
+    uid = os.getuid() if hasattr(os, "getuid") else "u"
+    icon_dir = os.path.join(tempfile.gettempdir(), f"quire_theme_icons_{uid}")
+    os.makedirs(icon_dir, exist_ok=True)
+    safe_hex = (color_hex or "#ffffff").lstrip("#").lower()
+    if kind == "check":
+        filename = f"check_{safe_hex}.svg"
+        svg = (
+            '<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 14 14">'
+            f'<path d="M2.5 7.4 L5.8 10.6 L11.5 3.6" fill="none" stroke="{color_hex}" '
+            'stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>'
+        )
+    else:
+        filename = f"down_arrow_{safe_hex}.svg"
+        svg = (
+            '<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 12 12">'
+            f'<path d="M2.2 4.0 L6.0 8.2 L9.8 4.0" fill="none" stroke="{color_hex}" '
+            'stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>'
+        )
+    path = os.path.join(icon_dir, filename)
+    if not os.path.exists(path):
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(svg)
+    return path.replace("\\", "/")
+
+
 def build_stylesheet(t):
+    check_ink = "#11111b" if _hex_luminance(t["accent"]) > 140 else "#ffffff"
+    check_url = _theme_icon_path("check", check_ink)
+    arrow_url = _theme_icon_path("down_arrow", t["text"])
     return f"""
         QMainWindow, QWidget {{ background-color: {t["bg_main"]}; color: {t["text"]}; }}
         QTextEdit {{ background-color: {t["bg_panel"]}; color: {t["text"]}; border: 1px solid {t["border"]}; padding: 18px; border-radius: 6px; }}
@@ -264,14 +307,16 @@ def build_stylesheet(t):
         QHeaderView::section {{ background-color: {t["bg_bar"]}; color: {t["muted"]}; padding: 4px; border: 1px solid {t["border"]}; }}
         QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {{ background-color: {t["bg_panel"]}; color: {t["text"]}; border: 1px solid {t["border"]}; border-radius: 4px; padding: 3px 6px; selection-background-color: {t["accent"]}; selection-color: {t["bg_main"]}; }}
         QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus {{ border: 1px solid {t["accent"]}; }}
-        QComboBox::drop-down {{ border: none; width: 18px; }}
+        QComboBox {{ padding-right: 22px; }}
+        QComboBox::drop-down {{ subcontrol-origin: padding; subcontrol-position: top right; border: none; width: 20px; }}
+        QComboBox::down-arrow {{ image: url("{arrow_url}"); width: 10px; height: 10px; }}
         QComboBox QAbstractItemView {{ background-color: {t["bg_panel"]}; color: {t["text"]}; border: 1px solid {t["border"]}; selection-background-color: {t["btn_hover"]}; }}
         QTabWidget::pane {{ border: 1px solid {t["border"]}; border-radius: 4px; top: -1px; }}
         QTabBar::tab {{ background-color: {t["bg_bar"]}; color: {t["muted"]}; padding: 5px 10px; border: 1px solid transparent; border-bottom: 2px solid transparent; border-top-left-radius: 4px; border-top-right-radius: 4px; margin-right: 1px; }}
         QTabBar::tab:hover {{ color: {t["text"]}; background-color: {t["btn"]}; }}
         QTabBar::tab:selected {{ color: {t["accent"]}; background-color: {t["bg_panel"]}; border-bottom: 2px solid {t["accent"]}; font-weight: bold; }}
         QCheckBox::indicator {{ width: 14px; height: 14px; border: 1px solid {t["border"]}; border-radius: 3px; background-color: {t["bg_panel"]}; }}
-        QCheckBox::indicator:checked {{ background-color: {t["accent"]}; border-color: {t["accent"]}; }}
+        QCheckBox::indicator:checked {{ background-color: {t["accent"]}; border-color: {t["accent"]}; image: url("{check_url}"); }}
         QPushButton {{ background-color: {t["btn"]}; color: {t["text"]}; border: 1px solid transparent; padding: 6px 12px; border-radius: 4px; font-weight: bold; }}
         QPushButton:hover {{ background-color: {t["btn_hover"]}; }}
         QPushButton:checked {{ background-color: {t["btn_hover"]}; border: 1px solid {t["accent"]}; color: {t["accent"]}; }}
